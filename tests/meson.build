@@ -397,4 +397,21 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
            args: [case, tracing, meson.current_build_dir() / ('av1-' + case + '-' + tracing + '.controls')], timeout: 15)
     endforeach
   endforeach
+  av1_tiles = executable('av1-tiles', 'av1-tiles.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'])
+  foreach case : ['order-params-first', 'order-params-first-repeat', 'order-data-first',
+                  'order-data-first-multi', 'order-data-first-repeat',
+                  'reject-data-data', 'reject-params-first-data-data', 'reject-trailing-data',
+                  'reject-data-only', 'reject-trailing-params', 'reject-range-data-first',
+                  'reject-range-offset', 'reject-range-params-first', 'reject-range-wrap',
+                  'geom-uniform-64', 'geom-uniform-128', 'geom-nonuniform-64',
+                  'geom-nonuniform-128', 'geom-uniform-impossible', 'geom-exhausted',
+                  'geom-raw-counts', 'geom-width', 'geom-area', 'geom-uniform-edge',
+                  'geom-superres', 'geom-end-picture', 'public-render-error',
+                  'submit-immediate', 'submit-deferred']
+    test('av1-tiles-' + case, av1_tiles, args: [case], timeout: 15)
+  endforeach
 endif
