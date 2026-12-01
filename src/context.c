@@ -223,12 +223,88 @@ VAStatus v4l2r_config_dimensions(struct v4l2r_driver *drv,
 }
 
 /*
+ * The AVD driver derives the Interchange tile grid (32x32 luma samples)
+ * from the coded picture and rejects a CAPTURE buffer whose size falls on
+ * another grid at submit.
+ */
+static bool same_tile_grid(uint32_t capture_width, uint32_t capture_height,
+			   uint32_t picture_width, uint32_t picture_height)
+{
+	return capture_width >= picture_width &&
+	       capture_height >= picture_height &&
+	       (capture_width + 31) / 32 == (picture_width + 31) / 32 &&
+	       (capture_height + 31) / 32 == (picture_height + 31) / 32;
+}
+
+/*
+ * Whether the picture is monochrome (4:0:0). Interchange is a two-component
+ * 4:2:0 layout. v4l2r_decode() sets the sequence controls before the first
+ * bind, so read them back; when they cannot be read, assume monochrome and
+ * keep linear.
+ */
+static bool capture_monochrome(struct v4l2r_context *ctx,
+			       const struct v4l2r_surface *surface)
+{
+	struct v4l2_ext_control control = {0};
+	struct v4l2_ext_controls controls = {
+		.which = V4L2_CTRL_WHICH_CUR_VAL,
+		.count = 1,
+		.controls = &control,
+	};
+
+	if (surface->rt_format == VA_RT_FORMAT_YUV400)
+		return true;
+
+	switch (ctx->codec ? ctx->codec->pixelformat : 0) {
+#if HAVE_V4L2_CTRL_H264
+	case V4L2_PIX_FMT_H264_SLICE: {
+		struct v4l2_ctrl_h264_sps sps = {0};
+
+		control.id = V4L2_CID_STATELESS_H264_SPS;
+		control.ptr = &sps;
+		control.size = sizeof(sps);
+		return ioctl(ctx->video_fd, VIDIOC_G_EXT_CTRLS, &controls) < 0 ||
+		       sps.chroma_format_idc == 0;
+	}
+#endif
+#if HAVE_V4L2_CTRL_HEVC
+	case V4L2_PIX_FMT_HEVC_SLICE: {
+		struct v4l2_ctrl_hevc_sps sps = {0};
+
+		control.id = V4L2_CID_STATELESS_HEVC_SPS;
+		control.ptr = &sps;
+		control.size = sizeof(sps);
+		return ioctl(ctx->video_fd, VIDIOC_G_EXT_CTRLS, &controls) < 0 ||
+		       sps.chroma_format_idc == 0;
+	}
+#endif
+#if HAVE_V4L2_CTRL_AV1
+	case V4L2_PIX_FMT_AV1_FRAME: {
+		struct v4l2_ctrl_av1_sequence sequence = {0};
+
+		control.id = V4L2_CID_STATELESS_AV1_SEQUENCE;
+		control.ptr = &sequence;
+		control.size = sizeof(sequence);
+		return ioctl(ctx->video_fd, VIDIOC_G_EXT_CTRLS, &controls) < 0 ||
+		       (sequence.flags & V4L2_AV1_SEQUENCE_FLAG_MONO_CHROME);
+	}
+#endif
+	default:
+		return false;
+	}
+}
+
+/*
  * Pick a CAPTURE format. Preference order:
  *  1. linear formats representable as VA images with matching bit depth,
  *     so display interop (dma-buf import) and readback work best,
  *  2. the driver preferred (default) format with matching bit depth,
  *  3. any known format with matching bit depth,
  *  4. any known format.
+ * Apple Interchange formats (opt-in) take no part in this ranking. When
+ * enabled, the Interchange twin of the chosen format replaces it if the
+ * decoder offers and accepts the twin on the tile grid of the picture, the
+ * picture is not monochrome, and no client export fixed another layout.
  */
 static int select_capture_format(struct v4l2r_context *ctx,
 				 struct v4l2r_surface *surface)
@@ -248,7 +324,7 @@ static int select_capture_format(struct v4l2r_context *ctx,
 		info = v4l2r_format_by_pixelformat(fmtdesc.pixelformat);
 		fmtdesc.index++;
 
-		if (!info)
+		if (!info || info->interchange)
 			continue;
 
 		bool depth_ok = !ctx->bit_depth ||
@@ -270,7 +346,8 @@ static int select_capture_format(struct v4l2r_context *ctx,
 	if (best_score < 6 &&
 	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &format) >= 0) {
 		info = v4l2r_format_by_pixelformat(v4l2r_format_pixelformat(&format));
-		if (info && (!ctx->bit_depth || info->bit_depth == ctx->bit_depth))
+		if (info && !info->interchange &&
+		    (!ctx->bit_depth || info->bit_depth == ctx->bit_depth))
 			best = info->pixelformat;
 	}
 
@@ -279,9 +356,57 @@ static int select_capture_format(struct v4l2r_context *ctx,
 
 	/* Clients may allocate a padded surface larger than the coded picture.
 	 * Keep its advertised chroma offset when importing pre-exported memory. */
-	return set_format(ctx, type, best,
-			surface->backing ? surface->backing->width : ctx->picture_width,
-			surface->backing ? surface->backing->height : ctx->picture_height, 0);
+	uint32_t width = surface->backing ? surface->backing->width :
+					    ctx->picture_width;
+	uint32_t height = surface->backing ? surface->backing->height :
+					     ctx->picture_height;
+
+	/* A surface exported before its first decode already told the client
+	 * its layout; keep linear when its backing is linear. */
+	uint32_t twin = v4l2r_interchange_twin(best);
+	if (twin && surface->backing && surface->backing->pixelformat != twin)
+		twin = 0;
+	if (twin) {
+		const char *reason = NULL;
+
+		if (capture_monochrome(ctx, surface))
+			reason = "monochrome picture";
+		else if (!v4l2r_capture_offers(ctx->video_fd, type, twin))
+			reason = "not offered";
+		else if (set_format(ctx, type, twin, width, height, 0) < 0 ||
+			 ioctl(ctx->video_fd, VIDIOC_G_FMT, &format) < 0 ||
+			 v4l2r_format_pixelformat(&format) != twin)
+			reason = "not accepted";
+		else if (!same_tile_grid(v4l2r_format_width(&format),
+					 v4l2r_format_height(&format),
+					 ctx->picture_width,
+					 ctx->picture_height))
+			reason = "CAPTURE size off the picture tile grid";
+
+		if (!reason) {
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
+				   "capture-format", 0,
+				   "using Apple Interchange %.4s instead of %.4s",
+				   (const char *)&twin, (const char *)&best);
+			return 0;
+		}
+
+		/* The exported layout cannot change any more. */
+		if (surface->backing) {
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+				   V4L2R_DIAG_UNSUPPORTED, "capture-format", 0,
+				   "exported Apple Interchange %.4s surface "
+				   "unusable: %s",
+				   (const char *)&twin, reason);
+			return -EINVAL;
+		}
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
+			   "capture-format", 0,
+			   "keeping %.4s, no Apple Interchange %.4s: %s",
+			   (const char *)&best, (const char *)&twin, reason);
+	}
+
+	return set_format(ctx, type, best, width, height, 0);
 }
 
 /* --- OUTPUT bitstream buffers with their media requests --- */
@@ -968,7 +1093,7 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 				v4l2r_format_by_pixelformat(
 					v4l2r_format_pixelformat(&ctx->capture_format));
 
-			if (info && !info->va_fourcc) {
+			if (info && !info->va_fourcc && !info->interchange) {
 				v4l2r_convert_setup(ctx);
 				if (!ctx->conv) {
 					v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,

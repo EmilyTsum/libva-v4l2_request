@@ -73,6 +73,20 @@ static inline uint64_t v4l2r_now_ns(void)
 /* In-flight job slots on the format converter, per decode context. */
 #define V4L2R_CONVERT_SLOTS		4
 
+/*
+ * Apple Interchange CAPTURE formats of the AVD decoder: the compressed,
+ * tiled reference surface (Y data, Y metadata, CbCr data, CbCr metadata in
+ * one buffer). Not in released UAPI headers yet. Note that the unrelated
+ * V4L2_PIX_FMT_NV12_10BE_8L128 is the big-endian 'AX12' code, a different
+ * value from the little-endian code here.
+ */
+#ifndef V4L2_PIX_FMT_APPLE_AX12
+#define V4L2_PIX_FMT_APPLE_AX12		v4l2_fourcc('A', 'X', '1', '2')
+#endif
+#ifndef V4L2_PIX_FMT_APPLE_AX03
+#define V4L2_PIX_FMT_APPLE_AX03		v4l2_fourcc('A', 'X', '0', '3')
+#endif
+
 #define V4L2R_ID_OFFSET_CONFIG		0x01000000
 #define V4L2R_ID_OFFSET_CONTEXT		0x02000000
 #define V4L2R_ID_OFFSET_SURFACE		0x04000000
@@ -709,9 +723,23 @@ struct v4l2r_format_info {
 	unsigned int rt_format;
 	unsigned int bit_depth;
 	bool linear;			/* mappable for DeriveImage/GetImage */
+	bool interchange;		/* Apple Interchange, see below */
 };
 
 const struct v4l2r_format_info *v4l2r_format_by_pixelformat(uint32_t pixelformat);
+
+/*
+ * Apple Interchange output is opt-in: LIBVA_V4L2_APPLE_INTERCHANGE=1. Without
+ * it the Interchange formats are unknown to the driver and every client gets
+ * the linear formats as before. With it, the AVD Interchange twin of the
+ * selected linear format (AX03 for P010, AX12 for NV12) is used when the
+ * decoder offers it, and exported with DRM_FORMAT_MOD_APPLE_INTERCHANGE.
+ * v4l2r_interchange_twin() returns 0 when disabled or when there is none.
+ */
+bool v4l2r_interchange_enabled(void);
+uint32_t v4l2r_interchange_twin(uint32_t linear_pixelformat);
+/* Whether VIDIOC_ENUM_FMT of queue type on fd lists pixelformat now. */
+bool v4l2r_capture_offers(int fd, uint32_t type, uint32_t pixelformat);
 const struct v4l2r_format_info *v4l2r_capture_format_info(struct v4l2r_context *ctx);
 
 /* --- decode engine (decode.c) --- */
