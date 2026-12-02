@@ -32,6 +32,16 @@
 _Static_assert(DRM_FORMAT_MOD_APPLE_INTERCHANGE == UINT64_C(0x0c00000000000003),
 	       "Apple Interchange modifier");
 
+/* DRM_FORMAT_P030 is missing from older libdrm headers (2.4.101 lacks it).
+ * The AX03 entry uses its standard fourcc code either way, so Interchange
+ * output does not silently stay linear on such a build. */
+#ifdef DRM_FORMAT_P030
+#define V4L2R_DRM_FORMAT_P030 DRM_FORMAT_P030
+#else
+#define V4L2R_DRM_FORMAT_P030 fourcc_code('P', '0', '3', '0')
+#endif
+_Static_assert(V4L2R_DRM_FORMAT_P030 == 0x30333050, "DRM P030 fourcc");
+
 #include "v4l2_request.h"
 
 /* Needs the va.h types pulled in by v4l2_request.h. */
@@ -215,10 +225,9 @@ static const struct v4l2r_format_info format_infos[] = {
 	 * Not mappable as a VA image and never sent through the converter. */
 	{ V4L2_PIX_FMT_APPLE_AX12, DRM_FORMAT_NV12, DRM_FORMAT_MOD_APPLE_INTERCHANGE,
 	  0, VA_RT_FORMAT_YUV420, 8, false, true },
-#if defined(DRM_FORMAT_P030)
-	{ V4L2_PIX_FMT_APPLE_AX03, DRM_FORMAT_P030, DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+	{ V4L2_PIX_FMT_APPLE_AX03, V4L2R_DRM_FORMAT_P030,
+	  DRM_FORMAT_MOD_APPLE_INTERCHANGE,
 	  0, VA_RT_FORMAT_YUV420_10, 10, false, true },
-#endif
 #if defined(V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT)
 	{ V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT, DRM_FORMAT_YUV420_8BIT,
 	  DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
@@ -260,7 +269,7 @@ uint32_t v4l2r_interchange_twin(uint32_t linear_pixelformat)
 		twin = V4L2_PIX_FMT_APPLE_AX03;
 #endif
 
-	/* Only twins the format table can export (AX03 needs DRM P030). */
+	/* Only twins the format table can export. */
 	return twin && v4l2r_format_by_pixelformat(twin) ? twin : 0;
 }
 
