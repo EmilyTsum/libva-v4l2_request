@@ -1,3 +1,9 @@
+# The suite checks the default linear export path. Clear the opt-in
+# Interchange switch so a value set in the caller's shell does not change
+# which path the tests take.
+add_test_setup('default', env: {'LIBVA_V4L2_APPLE_INTERCHANGE': ''},
+  is_default: true)
+
 failure_cleanup = executable('failure-cleanup', 'failure-cleanup.c', driver_sources,
   c_args: ['-UNDEBUG'],
   include_directories: [root_inc, include_directories('../src')],
