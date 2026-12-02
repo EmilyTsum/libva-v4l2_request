@@ -1353,6 +1353,7 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 			goto next;
 
 		ctx->ref_reuse_ordered = false;
+#if HAVE_V4L2_CTRL_AV1
 		if (ctx->is_avd && ctx->codec->pixelformat == V4L2_PIX_FMT_AV1_FRAME) {
 			int64_t ordered = 0;
 
@@ -1361,6 +1362,7 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 					&ordered) == 0)
 				ctx->ref_reuse_ordered = ordered != 0;
 		}
+#endif
 
 		/*
 		 * Only accept this decoder if the codec can actually be driven on
