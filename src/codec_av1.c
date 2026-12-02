@@ -576,8 +576,10 @@ static VAStatus av1_fill_frame(struct v4l2r_context *ctx)
 	 * The decoding process reads only the slots ref_frame_idx names: pixels,
 	 * motion fields, CDFs and the segmentation map all come from
 	 * ref_frame_idx[] (primary_ref_frame indexes it too). Intra frames read
-	 * none. The other slots only carry their identities, so a decode into
-	 * one of those buffers need not wait for this frame.
+	 * none, unless the client supplies a primary reference anyway: the
+	 * driver then takes the segmentation map from it, so count it. The
+	 * other slots only carry their identities, so a decode into one of
+	 * those buffers need not wait for this frame.
 	 */
 	unsigned int read_slots = 0;
 
@@ -585,6 +587,8 @@ static VAStatus av1_fill_frame(struct v4l2r_context *ctx)
 	    pic->pic_info_fields.bits.frame_type != AV1_INTRA_ONLY_FRAME)
 		for (int i = 0; i < 7; i++)
 			read_slots |= 1u << (pic->ref_frame_idx[i] & 7);
+	if (pic->primary_ref_frame < 7)
+		read_slots |= 1u << (pic->ref_frame_idx[pic->primary_ref_frame] & 7);
 
 	for (int i = 0; i < V4L2_AV1_TOTAL_REFS_PER_FRAME; i++) {
 		frame->reference_frame_ts[i] = (read_slots & (1u << i)) ?
