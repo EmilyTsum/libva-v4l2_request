@@ -895,6 +895,7 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 			       struct v4l2r_surface *surface)
 {
 	int index = surface->capture_index;
+	bool repointed = false;
 
 	/* Refresh the completion counter with anything already finished. */
 	v4l2r_reap_capture(ctx);
@@ -956,6 +957,7 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 				free_list_push(ctx, index);
 				return -EIO;
 			}
+			repointed = recycled;
 			ret = capture_attach_backing(ctx, index, surface);
 			if (ret < 0) {
 				free_list_push(ctx, index);
@@ -978,7 +980,11 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	if (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS)
 		return -EIO;
 	uint64_t t1 = v4l2r_now_ns();
-	if (v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) != VA_STATUS_SUCCESS)
+	/* An ordering driver holds the next decode into this buffer until the
+	 * frames that read it are done, but only for the memory it still has:
+	 * a buffer that was just re-pointed at new memory keeps the wait. */
+	if ((!ctx->ref_reuse_ordered || repointed) &&
+	    v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) != VA_STATUS_SUCCESS)
 		return -EIO;
 	uint64_t t2 = v4l2r_now_ns();
 	if (v4l2r_convert_drain_index(ctx, index) != VA_STATUS_SUCCESS)
@@ -1345,6 +1351,16 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 		ctx->media_fd = open(decoder->media_path, O_RDWR);
 		if (ctx->media_fd < 0)
 			goto next;
+
+		ctx->ref_reuse_ordered = false;
+		if (ctx->is_avd && ctx->codec->pixelformat == V4L2_PIX_FMT_AV1_FRAME) {
+			int64_t ordered = 0;
+
+			if (v4l2r_query_control_default(ctx,
+					V4L2_CID_APPLE_AVD_AV1_REF_REUSE,
+					&ordered) == 0)
+				ctx->ref_reuse_ordered = ordered != 0;
+		}
 
 		/*
 		 * Only accept this decoder if the codec can actually be driven on

@@ -60,6 +60,12 @@ static inline uint64_t v4l2r_now_ns(void)
 #define V4L2R_MAX_DECODERS		8
 #define V4L2R_MAX_PIXELFORMATS		16
 
+/* Read-only AVD control: the driver orders reuse of an AV1 reference
+ * buffer after every earlier frame that reads it. */
+#ifndef V4L2_CID_APPLE_AVD_AV1_REF_REUSE
+#define V4L2_CID_APPLE_AVD_AV1_REF_REUSE	(V4L2_CID_USER_BASE + 0x1240)
+#endif
+
 /* Number of OUTPUT (bitstream) buffers in the per-context circular queue. */
 #define V4L2R_OUTPUT_BUFFERS		4
 /* Largest CAPTURE buffer count we can track in the queued bitmask. With a
@@ -424,6 +430,10 @@ struct v4l2r_context {
 	/* AV1: queue each frame at EndPicture instead of holding it until the
 	 * next frame (the decoder ignores refresh_frame_flags). */
 	bool av1_submit_at_end;
+	/* The driver itself holds a frame until no earlier frame still
+	 * reads its target buffer, so binding a CAPTURE buffer need not wait
+	 * for the frames that reference it (V4L2_CID_APPLE_AVD_AV1_REF_REUSE). */
+	bool ref_reuse_ordered;
 
 	unsigned int picture_width;
 	unsigned int picture_height;
