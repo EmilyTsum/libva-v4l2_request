@@ -762,6 +762,11 @@ static inline uint64_t v4l2r_capture_index_timestamp(int index)
 /* Timestamp of a usable reference buffer in this decoder context.
  * Returns 0 for missing, foreign, detached or known-failed references. */
 uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id);
+/* The same lookup for a buffer the frame being assembled names but does not
+ * read, for example a DPB slot no reference index selects. Its reuse is not
+ * gated on that frame. */
+uint64_t v4l2r_surface_timestamp_unread(struct v4l2r_context *ctx,
+					VASurfaceID id);
 
 int v4l2r_set_controls(struct v4l2r_context *ctx, int request_fd,
 		       struct v4l2_ext_control *controls, unsigned int count);

@@ -26,7 +26,8 @@
 /* Room kept at the tail of the OUTPUT buffer, zeroed before submission. */
 #define V4L2R_BITSTREAM_PADDING	64
 
-uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id)
+static uint64_t surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id,
+				  bool reference)
 {
 	struct v4l2r_surface *surface = V4L2R_SURFACE_GET(ctx->drv, id);
 
@@ -41,11 +42,22 @@ uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id)
 
 	/* Remember that the frame currently being assembled references this
 	 * CAPTURE buffer, so its reuse can be gated on that frame completing. */
-	if (ctx->in_picture)
+	if (reference && ctx->in_picture)
 		ctx->pic.ref_mask |=
 			UINT64_C(1) << surface->capture_index;
 
 	return v4l2r_capture_index_timestamp(surface->capture_index);
+}
+
+uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id)
+{
+	return surface_timestamp(ctx, id, true);
+}
+
+uint64_t v4l2r_surface_timestamp_unread(struct v4l2r_context *ctx,
+					VASurfaceID id)
+{
+	return surface_timestamp(ctx, id, false);
 }
 
 int v4l2r_set_controls(struct v4l2r_context *ctx, int request_fd,
