@@ -361,6 +361,17 @@ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
 	surface->backing = NULL;
 }
 
+/* ioctl() on a probe fd, retried on EINTR. Returns 0 or -errno. */
+static int probe_ioctl(int fd, unsigned long request, void *arg)
+{
+	int ret;
+
+	do
+		ret = ioctl(fd, request, arg);
+	while (ret < 0 && errno == EINTR);
+	return ret < 0 ? -errno : 0;
+}
+
 /*
  * Apple AVD sizes the reference data it stores after the picture from the bit
  * depth of the last SPS or AV1 sequence header, not from the CAPTURE pixel
@@ -370,10 +381,14 @@ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
  * requested size before sizing a P010 (or its Interchange twin AX03) CAPTURE
  * format.
  * Decoders that do not derive anything from the SPS here are unaffected, and a
- * rejected control is harmless: the probe goes on as before.
+ * rejected control (EINVAL, ERANGE, ENOTTY, EACCES) is harmless: the probe
+ * goes on as before. Any other failure (EIO, EBUSY, ENOMEM, ...) may leave
+ * the decoder sized for 8 bits, so it is returned as -errno and the caller
+ * must not trust a size probed after it. EINTR is retried. Returns 0
+ * otherwise.
  */
-static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
-				uint32_t width, uint32_t height)
+static int probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
+			       uint32_t width, uint32_t height)
 {
 #if HAVE_V4L2_PIX_FMT_P010
 #if HAVE_V4L2_CTRL_H264
@@ -394,7 +409,7 @@ static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
 
 	if (pixelformat != V4L2_PIX_FMT_P010 &&
 	    pixelformat != V4L2_PIX_FMT_APPLE_AX03)
-		return;
+		return 0;
 
 	switch (coded) {
 #if HAVE_V4L2_CTRL_H264
@@ -438,14 +453,18 @@ static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
 		break;
 #endif
 	default:
-		return;
+		return 0;
 	}
 
 	/* Referenced by the codec cases above; the no-op casts keep them used
 	 * when neither codec is compiled in. */
 	(void)width;
 	(void)height;
-	(void)ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
+	int ret = probe_ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
+
+	if (ret == -EINVAL || ret == -ERANGE || ret == -ENOTTY || ret == -EACCES)
+		return 0;
+	return ret;
 #else
 	/* Without the P010 UAPI there is nothing to pre-size: the P010 capture
 	 * format cannot be requested in the first place. */
@@ -454,18 +473,8 @@ static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
 	(void)pixelformat;
 	(void)width;
 	(void)height;
+	return 0;
 #endif
-}
-
-/* ioctl() on a probe fd, retried on EINTR. Returns 0 or -errno. */
-static int probe_ioctl(int fd, unsigned long request, void *arg)
-{
-	int ret;
-
-	do
-		ret = ioctl(fd, request, arg);
-	while (ret < 0 && errno == EINTR);
-	return ret < 0 ? -errno : 0;
 }
 
 /*
@@ -493,11 +502,12 @@ static bool capture_fits(const struct v4l2_format *format,
  * Set the coded OUTPUT format, then whether CAPTURE produces pixelformat at
  * width x height (see capture_fits()). Returns 1 when it does, 0 when the
  * device does not (EINVAL or another format or size), -errno when an ioctl
- * failed for another reason and the answer is unknown.
+ * failed for another reason and the answer is unknown. With result, a
+ * return of 1 also gives the CAPTURE format the device settled on.
  */
 static int probe_capture(int fd, bool mplane, uint32_t coded,
 			 uint32_t pixelformat, uint32_t width, uint32_t height,
-			 bool same_grid)
+			 bool same_grid, struct v4l2_format *result)
 {
 	struct v4l2_format out = {
 		.type = mplane ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
@@ -529,14 +539,20 @@ static int probe_capture(int fd, bool mplane, uint32_t coded,
 
 	ret = probe_ioctl(fd, VIDIOC_S_FMT, &out);
 	if (!ret) {
-		probe_set_bit_depth(fd, coded, pixelformat, width, height);
-		ret = probe_ioctl(fd, VIDIOC_S_FMT, &format);
+		/* A failed bit-depth probe leaves the answer unknown. */
+		ret = probe_set_bit_depth(fd, coded, pixelformat, width, height);
+		if (!ret)
+			ret = probe_ioctl(fd, VIDIOC_S_FMT, &format);
 	}
 	if (ret == -EINVAL)
 		return 0;
 	if (ret < 0)
 		return ret;
-	return capture_fits(&format, pixelformat, width, height, same_grid);
+	if (!capture_fits(&format, pixelformat, width, height, same_grid))
+		return 0;
+	if (result)
+		*result = format;
+	return 1;
 }
 
 /* Like v4l2r_capture_offers(), with probe_capture() return values. */
@@ -560,6 +576,54 @@ static int probe_offers(int fd, bool mplane, uint32_t pixelformat)
 	}
 }
 
+/*
+ * The CAPTURE layout an Interchange backing must have so that a decode
+ * context of any eligible codec on any decoder node accepts it at bind
+ * (backing_matches_capture() in context.c): one width, height, pitch and
+ * plane count for all of them, and per plane the largest sizeimage any of
+ * them asks for.
+ */
+struct interchange_bind {
+	bool valid;
+	uint32_t width, height, pitch;
+	unsigned int nb_planes;
+	uint32_t sizeimage[VIDEO_MAX_PLANES];
+};
+
+/* Add one probed CAPTURE format. False when its layout differs. */
+static bool interchange_bind_add(struct interchange_bind *bind,
+				 const struct v4l2_format *format)
+{
+	bool mplane = V4L2_TYPE_IS_MULTIPLANAR(format->type);
+	unsigned int nb_planes = mplane ? format->fmt.pix_mp.num_planes : 1;
+
+	if (!nb_planes || nb_planes > VIDEO_MAX_PLANES)
+		return false;
+	if (!bind->valid) {
+		*bind = (struct interchange_bind) {
+			.valid = true,
+			.width = v4l2r_format_width(format),
+			.height = v4l2r_format_height(format),
+			.pitch = v4l2r_format_bytesperline(format),
+			.nb_planes = nb_planes,
+		};
+	} else if (bind->width != v4l2r_format_width(format) ||
+		   bind->height != v4l2r_format_height(format) ||
+		   bind->pitch != v4l2r_format_bytesperline(format) ||
+		   bind->nb_planes != nb_planes) {
+		return false;
+	}
+
+	for (unsigned int i = 0; i < nb_planes; i++) {
+		uint32_t size = mplane ? format->fmt.pix_mp.plane_fmt[i].sizeimage :
+					 format->fmt.pix.sizeimage;
+
+		if (size > bind->sizeimage[i])
+			bind->sizeimage[i] = size;
+	}
+	return true;
+}
+
 enum interchange_fit {
 	INTERCHANGE_NO_CODEC,	/* no coded format produces the linear twin */
 	INTERCHANGE_FITS,
@@ -572,21 +636,25 @@ enum interchange_fit {
  * coded format that produces the linear format at this size must also
  * offer and produce its Interchange twin on the same tile grid (the test
  * the decode context makes in select_capture_format()), so a later context
- * for any of them can decode into it. Returns an enum interchange_fit, or
- * -errno when a probe failed and the answer is unknown: such a codec is
- * not skipped as ineligible.
+ * for any of them can decode into it. With bind, each of those twin
+ * layouts must also match the layout in bind (see interchange_bind_add()),
+ * which collects them. Returns an enum interchange_fit, or -errno when a
+ * probe failed and the answer is unknown: such a codec is not skipped as
+ * ineligible.
  */
 static int interchange_check_node(int fd, bool mplane,
 				  const struct v4l2r_decoder *decoder,
 				  uint32_t linear, uint32_t twin,
-				  uint32_t width, uint32_t height)
+				  uint32_t width, uint32_t height,
+				  struct interchange_bind *bind)
 {
 	unsigned int eligible = 0;
 
 	for (unsigned int c = 0; c < decoder->nb_pixelformats; c++) {
 		uint32_t coded = decoder->pixelformats[c];
+		struct v4l2_format format = {0};
 		int ret = probe_capture(fd, mplane, coded, linear,
-					width, height, false);
+					width, height, false, NULL);
 
 		if (ret < 0)
 			return ret;
@@ -596,10 +664,10 @@ static int interchange_check_node(int fd, bool mplane,
 		ret = probe_offers(fd, mplane, twin);
 		if (ret > 0)
 			ret = probe_capture(fd, mplane, coded, twin,
-					    width, height, true);
+					    width, height, true, &format);
 		if (ret < 0)
 			return ret;
-		if (!ret)
+		if (!ret || (bind && !interchange_bind_add(bind, &format)))
 			return INTERCHANGE_REJECTED;
 	}
 
@@ -610,13 +678,15 @@ static int interchange_check_node(int fd, bool mplane,
  * Context creation may later pick any enumerated decoder node that takes
  * the codec, and a node that only produces the linear format would then
  * reject the Interchange backing. Use the twin only when every node that
- * produces the linear format at this size passes interchange_check_node().
+ * produces the linear format at this size passes interchange_check_node(),
+ * all with one bind layout, collected in bind.
  * Returns 1 when it does (and at least one node produces it), 0 when not,
  * -errno when a node could not be probed and the answer is unknown.
  */
 static int interchange_fits_every_decoder(struct v4l2r_driver *drv,
 					  uint32_t linear, uint32_t twin,
-					  uint32_t width, uint32_t height)
+					  uint32_t width, uint32_t height,
+					  struct interchange_bind *bind)
 {
 	bool fits = false;
 
@@ -644,7 +714,7 @@ static int interchange_fits_every_decoder(struct v4l2r_driver *drv,
 			ret = interchange_check_node(fd,
 					capabilities & V4L2_CAP_VIDEO_M2M_MPLANE,
 					&drv->decoders[n], linear, twin,
-					width, height);
+					width, height, bind);
 		} else if (ret == -ENOTTY || ret == -ENODEV) {
 			ret = INTERCHANGE_NO_CODEC;
 		}
@@ -662,6 +732,76 @@ static int interchange_fits_every_decoder(struct v4l2r_driver *drv,
 }
 
 /*
+ * Create one MMAP CAPTURE buffer of allocation on the throwaway fd and
+ * export its planes into backing (plane count and sizes, dma-buf fds).
+ * Returns 0, or -1 with *saw_enomem set when CREATE_BUFS ran out of memory.
+ */
+static int backing_export(int fd, const struct v4l2_format *allocation,
+			  struct v4l2r_surface_backing *backing,
+			  bool *saw_enomem)
+{
+	bool mplane = V4L2_TYPE_IS_MULTIPLANAR(allocation->type);
+	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+	struct v4l2_buffer buffer = {0};
+	struct v4l2_create_buffers buffers = {
+		.count = 1,
+		.memory = V4L2_MEMORY_MMAP,
+		.format = *allocation,
+	};
+
+	/* Keep coherent MMAP. This backing is exported and the
+	 * allocating queue is closed; the live decoder imports the
+	 * dma-buf. Cache hints on this throwaway fd do not establish
+	 * a CPU/importer sync contract (docs/EARLY_EXPORT_COHERENCE.md).
+	 * Snapshot errno before close so CMA exhaustion stays
+	 * ALLOCATION_FAILED. */
+	if (ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
+		if (errno == ENOMEM)
+			*saw_enomem = true;
+		return -1;
+	}
+
+	buffer.type = allocation->type;
+	buffer.index = buffers.index;
+	if (mplane) {
+		buffer.length = VIDEO_MAX_PLANES;
+		buffer.m.planes = planes;
+	}
+	if (ioctl(fd, VIDIOC_QUERYBUF, &buffer) < 0)
+		return -1;
+
+	if (mplane) {
+		backing->nb_planes = buffer.length;
+		for (unsigned int i = 0; i < buffer.length; i++)
+			backing->plane_size[i] = buffer.m.planes[i].length;
+	} else {
+		backing->nb_planes = 1;
+		backing->plane_size[0] = buffer.length;
+	}
+
+	for (unsigned int i = 0; i < backing->nb_planes; i++) {
+		struct v4l2_exportbuffer exportbuffer = {
+			.type = allocation->type,
+			.index = buffer.index,
+			.plane = i,
+			.flags = O_RDWR | O_CLOEXEC,
+		};
+
+		if (ioctl(fd, VIDIOC_EXPBUF, &exportbuffer) < 0) {
+			for (unsigned int j = 0; j < i; j++) {
+				close(backing->dmabuf_fd[j]);
+				backing->dmabuf_fd[j] = -1;
+			}
+			return -1;
+		}
+
+		backing->dmabuf_fd[i] = exportbuffer.fd;
+	}
+
+	return 0;
+}
+
+/*
  * Allocate dma-buf backing for a surface that is not bound to a decode
  * context, using the CAPTURE queue of one of the enumerated decoders on
  * a throwaway file descriptor. Each open of a mem2mem device is its own
@@ -675,12 +815,13 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 			      uint32_t pixelformat, uint32_t linear)
 {
 	struct v4l2r_surface_backing *backing;
+	struct interchange_bind bind = {0};
 	bool saw_enomem = false;
 
 	if (linear) {
 		int fits = interchange_fits_every_decoder(drv, linear,
 							  pixelformat,
-							  width, height);
+							  width, height, &bind);
 
 		if (fits < 0)
 			v4l2r_trace("Interchange %.4s %ux%u: probe failed (%s), "
@@ -702,9 +843,6 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 	/* Try each enumerated decoder until one produces the layout. */
 	for (unsigned int n = 0; n < drv->nb_decoders; n++) {
 		struct v4l2_capability capability = {0};
-		struct v4l2_create_buffers buffers;
-		struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
-		struct v4l2_buffer buffer = {0};
 		struct v4l2_format format = {0};
 		unsigned int capabilities;
 		bool mplane;
@@ -744,7 +882,7 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 		if (linear) {
 			if (interchange_check_node(fd, mplane, &drv->decoders[n],
 						   linear, pixelformat,
-						   width, height) !=
+						   width, height, NULL) !=
 			    INTERCHANGE_FITS)
 				goto next;
 			nb_coded = drv->decoders[n].nb_pixelformats;
@@ -817,6 +955,15 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 			backing->nb_planes = 1;
 		}
 
+		/* An Interchange backing must bind on every eligible codec of
+		 * every node: same layout, the largest sizeimage of them all. */
+		if (linear &&
+		    (backing->width != bind.width ||
+		     backing->height != bind.height ||
+		     backing->pitch != bind.pitch ||
+		     backing->nb_planes != bind.nb_planes))
+			goto next;
+
 		/* Export may precede context creation, so the codec is unknown.
 		 * Reserve enough tail storage for every codec with this layout;
 		 * AVD keeps codec-specific reference data after the visible image. */
@@ -859,60 +1006,22 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 		probe_set_bit_depth(fd, coded, pixelformat, width, height);
 		if (ioctl(fd, VIDIOC_S_FMT, &format) < 0)
 			goto next;
-
-		buffers = (struct v4l2_create_buffers) {
-			.count = 1,
-			.memory = V4L2_MEMORY_MMAP,
-			.format = allocation,
-		};
-		/* Keep coherent MMAP. This backing is exported and the
-		 * allocating queue is closed; the live decoder imports the
-		 * dma-buf. Cache hints on this throwaway fd do not establish
-		 * a CPU/importer sync contract (docs/EARLY_EXPORT_COHERENCE.md).
-		 * Snapshot errno before close so CMA exhaustion stays
-		 * ALLOCATION_FAILED. */
-		if (ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
-			if (errno == ENOMEM)
-				saw_enomem = true;
-			goto next;
-		}
-
-		buffer.type = format.type;
-		buffer.index = buffers.index;
-		if (mplane) {
-			buffer.length = VIDEO_MAX_PLANES;
-			buffer.m.planes = planes;
-		}
-		if (ioctl(fd, VIDIOC_QUERYBUF, &buffer) < 0)
-			goto next;
-
-		if (mplane) {
-			backing->nb_planes = buffer.length;
-			for (unsigned int i = 0; i < buffer.length; i++)
-				backing->plane_size[i] = buffer.m.planes[i].length;
-		} else {
-			backing->nb_planes = 1;
-			backing->plane_size[0] = buffer.length;
-		}
-
-		for (unsigned int i = 0; i < backing->nb_planes; i++) {
-			struct v4l2_exportbuffer exportbuffer = {
-				.type = format.type,
-				.index = buffer.index,
-				.plane = i,
-				.flags = O_RDWR | O_CLOEXEC,
-			};
-
-			if (ioctl(fd, VIDIOC_EXPBUF, &exportbuffer) < 0) {
-				for (unsigned int j = 0; j < i; j++) {
-					close(backing->dmabuf_fd[j]);
-					backing->dmabuf_fd[j] = -1;
-				}
-				goto next;
+		/* Interchange: also the largest sizeimage any eligible codec on
+		 * any node asks for (interchange_fits_every_decoder()), so the
+		 * backing binds whichever of them a context picks. */
+		for (unsigned int i = 0; linear && i < bind.nb_planes; i++) {
+			if (!mplane) {
+				if (bind.sizeimage[i] > allocation.fmt.pix.sizeimage)
+					allocation.fmt.pix.sizeimage = bind.sizeimage[i];
+			} else if (bind.sizeimage[i] >
+				   allocation.fmt.pix_mp.plane_fmt[i].sizeimage) {
+				allocation.fmt.pix_mp.plane_fmt[i].sizeimage =
+					bind.sizeimage[i];
 			}
-
-			backing->dmabuf_fd[i] = exportbuffer.fd;
 		}
+
+		if (backing_export(fd, &allocation, backing, &saw_enomem) < 0)
+			goto next;
 
 		backing->pixelformat = pixelformat;
 		close(fd);
@@ -962,6 +1071,105 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 
 	return backing_alloc(drv, surface, surface->width, surface->height,
 			     pixelformat, 0);
+}
+
+/*
+ * Backing for a surface first bound to a decode context whose CAPTURE queue
+ * already decodes into client dma-bufs: the exact negotiated CAPTURE format
+ * of the context, allocated on a throwaway instance of the context's own
+ * decoder node. The early export selection is not run again: it could pick
+ * another layout than the queue has (say AX03 after a transient probe left
+ * the first surface and the queue on P010), which the bind then refuses.
+ */
+VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
+					     struct v4l2r_surface *surface)
+{
+	const struct v4l2_format *capture = &ctx->capture_format;
+	bool mplane = V4L2_TYPE_IS_MULTIPLANAR(capture->type);
+	unsigned int nb_planes = mplane ? capture->fmt.pix_mp.num_planes : 1;
+	uint32_t pixelformat = v4l2r_format_pixelformat(capture);
+	uint32_t coded = v4l2r_format_pixelformat(&ctx->output_format);
+	struct v4l2r_surface_backing *backing;
+	struct v4l2_format out = ctx->output_format;
+	struct v4l2_format format = { .type = capture->type };
+	struct v4l2_format allocation;
+	bool saw_enomem = false;
+	int fd;
+
+	if (!ctx->decoder || !nb_planes || nb_planes > VIDEO_MAX_PLANES)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	if (mplane) {
+		format.fmt.pix_mp.width = capture->fmt.pix_mp.width;
+		format.fmt.pix_mp.height = capture->fmt.pix_mp.height;
+		format.fmt.pix_mp.pixelformat = pixelformat;
+		format.fmt.pix_mp.num_planes = nb_planes;
+	} else {
+		format.fmt.pix.width = capture->fmt.pix.width;
+		format.fmt.pix.height = capture->fmt.pix.height;
+		format.fmt.pix.pixelformat = pixelformat;
+	}
+
+	backing = calloc(1, sizeof(*backing));
+	if (!backing)
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+		backing->dmabuf_fd[i] = -1;
+
+	fd = open(ctx->decoder->video_path, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		goto fail;
+
+	/* The coded format and size of the context, the bit depth the CAPTURE
+	 * format implies, then the CAPTURE format itself; the device must
+	 * report exactly the layout of the context. The sizes below are at
+	 * least those of the context, so a failed bit-depth probe only
+	 * leaves the device's own minimum smaller. */
+	if (probe_ioctl(fd, VIDIOC_S_FMT, &out) < 0)
+		goto fail;
+	probe_set_bit_depth(fd, coded, pixelformat,
+			    v4l2r_format_width(&ctx->output_format),
+			    v4l2r_format_height(&ctx->output_format));
+	if (probe_ioctl(fd, VIDIOC_S_FMT, &format) < 0)
+		goto fail;
+	if (v4l2r_format_pixelformat(&format) != pixelformat ||
+	    v4l2r_format_width(&format) != v4l2r_format_width(capture) ||
+	    v4l2r_format_height(&format) != v4l2r_format_height(capture) ||
+	    v4l2r_format_bytesperline(&format) != v4l2r_format_bytesperline(capture) ||
+	    (mplane && format.fmt.pix_mp.num_planes != nb_planes))
+		goto fail;
+
+	/* At least what the context's queue requires of every buffer. */
+	allocation = format;
+	for (unsigned int i = 0; i < nb_planes; i++) {
+		if (mplane) {
+			if (capture->fmt.pix_mp.plane_fmt[i].sizeimage >
+			    allocation.fmt.pix_mp.plane_fmt[i].sizeimage)
+				allocation.fmt.pix_mp.plane_fmt[i].sizeimage =
+					capture->fmt.pix_mp.plane_fmt[i].sizeimage;
+		} else if (capture->fmt.pix.sizeimage > allocation.fmt.pix.sizeimage) {
+			allocation.fmt.pix.sizeimage = capture->fmt.pix.sizeimage;
+		}
+	}
+
+	backing->width = v4l2r_format_width(capture);
+	backing->height = v4l2r_format_height(capture);
+	backing->pitch = v4l2r_format_bytesperline(capture);
+	backing->nb_planes = nb_planes;
+	if (backing_export(fd, &allocation, backing, &saw_enomem) < 0)
+		goto fail;
+
+	backing->pixelformat = pixelformat;
+	close(fd);
+	surface->backing = backing;
+	return VA_STATUS_SUCCESS;
+
+fail:
+	if (fd >= 0)
+		close(fd);
+	free(backing);
+	return saw_enomem ? VA_STATUS_ERROR_ALLOCATION_FAILED :
+			    VA_STATUS_ERROR_OPERATION_FAILED;
 }
 
 /*

@@ -330,6 +330,10 @@ struct v4l2r_frame_view {
 /* Allocate standalone backing sized like the surface itself. */
 VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 				     struct v4l2r_surface *surface);
+struct v4l2r_context;
+/* Allocate standalone backing with the negotiated CAPTURE format of ctx. */
+VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
+					     struct v4l2r_surface *surface);
 
 /* Resolve the memory view of a surface, allocating standalone backing
  * for unbound surfaces on demand. */
@@ -414,6 +418,8 @@ struct v4l2r_context {
 
 	int video_fd;
 	int media_fd;
+	/* The node video_fd was opened from; NULL for VPP contexts. */
+	const struct v4l2r_decoder *decoder;
 	bool is_avd;
 	/* AV1: queue each frame at EndPicture instead of holding it until the
 	 * next frame (the decoder ignores refresh_frame_flags). */

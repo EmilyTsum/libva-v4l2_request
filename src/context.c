@@ -825,8 +825,9 @@ static int capture_attach_backing(struct v4l2r_context *ctx, int index,
 	struct v4l2r_capture_buffer *capture = &ctx->captures[index];
 	struct v4l2r_surface_backing *backing;
 
+	/* Later surfaces take the layout this queue already negotiated. */
 	if (!surface->backing &&
-	    v4l2r_surface_alloc_backing(ctx->drv, surface) != VA_STATUS_SUCCESS) {
+	    v4l2r_surface_alloc_capture_backing(ctx, surface) != VA_STATUS_SUCCESS) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_ALLOCATION,
 			   "backing-alloc", -ENOMEM,
 			   "failed to allocate dma-buf backing for surface 0x%08x",
@@ -1387,6 +1388,7 @@ next:
 		goto fail;
 	}
 
+	ctx->decoder = decoder;
 	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO, "create-context", 0,
 		   "decoding %s via %s [%s] (media %s)",
 		   ctx->codec->name, decoder->video_path, decoder->card,
