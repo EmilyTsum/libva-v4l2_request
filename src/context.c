@@ -295,6 +295,38 @@ static bool capture_monochrome(struct v4l2r_context *ctx,
 }
 
 /*
+ * Whether the first AV1 picture uses superres. Its coded width can fall on
+ * other 32x32 tile columns than the stored (upscaled) picture, which an
+ * Interchange buffer of the upscaled size cannot hold. VA-API carries no
+ * sequence-level superres flag, so v4l2r_decode() sets it in the sequence
+ * control from the first picture before the first bind.
+ */
+static bool capture_av1_superres(struct v4l2r_context *ctx)
+{
+#if HAVE_V4L2_CTRL_AV1
+	struct v4l2_ctrl_av1_sequence sequence = {0};
+	struct v4l2_ext_control control = {
+		.id = V4L2_CID_STATELESS_AV1_SEQUENCE,
+		.size = sizeof(sequence),
+		.ptr = &sequence,
+	};
+	struct v4l2_ext_controls controls = {
+		.which = V4L2_CTRL_WHICH_CUR_VAL,
+		.count = 1,
+		.controls = &control,
+	};
+
+	if (!ctx->codec || ctx->codec->pixelformat != V4L2_PIX_FMT_AV1_FRAME)
+		return false;
+	return ioctl(ctx->video_fd, VIDIOC_G_EXT_CTRLS, &controls) < 0 ||
+	       (sequence.flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_SUPERRES);
+#else
+	(void)ctx;
+	return false;
+#endif
+}
+
+/*
  * Pick a CAPTURE format. Preference order:
  *  1. linear formats representable as VA images with matching bit depth,
  *     so display interop (dma-buf import) and readback work best,
@@ -304,7 +336,8 @@ static bool capture_monochrome(struct v4l2r_context *ctx,
  * Apple Interchange formats (opt-in) take no part in this ranking. When
  * enabled, the Interchange twin of the chosen format replaces it if the
  * decoder offers and accepts the twin on the tile grid of the picture, the
- * picture is not monochrome, and no client export fixed another layout.
+ * picture is not monochrome, the first AV1 picture does not use superres,
+ * and no client export fixed another layout.
  */
 static int select_capture_format(struct v4l2r_context *ctx,
 				 struct v4l2r_surface *surface)
@@ -371,6 +404,8 @@ static int select_capture_format(struct v4l2r_context *ctx,
 
 		if (capture_monochrome(ctx, surface))
 			reason = "monochrome picture";
+		else if (capture_av1_superres(ctx))
+			reason = "AV1 superres";
 		else if (!v4l2r_capture_offers(ctx->video_fd, type, twin))
 			reason = "not offered";
 		else if (set_format(ctx, type, twin, width, height, 0) < 0 ||

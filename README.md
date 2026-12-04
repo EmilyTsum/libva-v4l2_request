@@ -302,8 +302,11 @@ to its own DRM minimum for widths of 6k + 3), `width` and the width rounded up t
 for NV12. At 7680x4320 10-bit this is CbCr offset 43,569,152, pitches
 10,240 and 10,240, layout end 64,829,440. `VA_EXPORT_SURFACE_SEPARATE_LAYERS` fails with
 `VA_STATUS_ERROR_INVALID_SURFACE`. A decode context keeps the linear format for a
-monochrome picture and when the Interchange CAPTURE size falls on another 32x32 tile
-grid than the picture. A surface exported before a decode context exists gets the
+monochrome picture, for an AV1 stream whose first picture uses superres, and when the
+Interchange CAPTURE size falls on another 32x32 tile grid than the picture. VA-API does
+not say whether an AV1 sequence allows superres, so a stream that starts without it
+and later codes a superres picture off the tile grid fails to decode that picture. A
+surface exported before a decode context exists gets the
 Interchange layout only when, on every decoder node, every codec that produces the
 linear format at the surface size also offers and produces its Interchange twin on the
 same tile grid; otherwise, or when a probe fails, it stays linear. These surfaces

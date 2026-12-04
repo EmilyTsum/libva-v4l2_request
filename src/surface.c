@@ -1099,9 +1099,11 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
  * the first surface and the queue on P010), which the bind then refuses.
  * Like an early backing, it reserves per plane the largest sizeimage any
  * codec of that node asks for with this layout, so the surface still binds
- * a later context of another codec. A surface created with an explicit
- * pixel format that the queue does not produce is refused with
- * VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT.
+ * a later context of another codec. A surface larger than the queue's
+ * pictures, or whose format (explicit, or implied by its RT format as in
+ * v4l2r_surface_alloc_backing()) the queue does not produce, is refused with
+ * VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT, as a bare backing of its own would
+ * not match the queue either.
  */
 VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 					     struct v4l2r_surface *surface)
@@ -1122,17 +1124,24 @@ VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 	if (!ctx->decoder || !nb_planes || nb_planes > VIDEO_MAX_PLANES)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
-	/* Keep the format the client asked for: an Interchange queue holds
-	 * the twin of its linear format (AX12 of NV12, AX03 of P010). */
-	if (surface->fourcc == VA_FOURCC_NV12 &&
-	    pixelformat != V4L2_PIX_FMT_NV12 &&
-	    pixelformat != V4L2_PIX_FMT_APPLE_AX12)
-		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
-	if (surface->fourcc == VA_FOURCC_P010 &&
+	/* Keep the format the surface stands for, chosen as for a bare
+	 * backing: P010 when asked for, or for a 10-bit RT format without a
+	 * converter; NV12 otherwise. An Interchange queue holds the twin of
+	 * its linear format (AX12 of NV12, AX03 of P010). */
+	bool want_p010 = surface->fourcc == VA_FOURCC_P010 ||
+		(!surface->fourcc &&
+		 (surface->rt_format & VA_RT_FORMAT_YUV420_10) &&
+		 !v4l2r_converter_available(ctx->drv));
+	if (want_p010 ?
 #if HAVE_V4L2_PIX_FMT_P010
 	    pixelformat != V4L2_PIX_FMT_P010 &&
 #endif
-	    pixelformat != V4L2_PIX_FMT_APPLE_AX03)
+	    pixelformat != V4L2_PIX_FMT_APPLE_AX03 :
+	    pixelformat != V4L2_PIX_FMT_NV12 &&
+	    pixelformat != V4L2_PIX_FMT_APPLE_AX12)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+	if (surface->width > v4l2r_format_width(capture) ||
+	    surface->height > v4l2r_format_height(capture))
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
 	if (mplane) {
@@ -1158,8 +1167,9 @@ VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 
 	/* Every other codec of the node that produces this exact layout at
 	 * the context's size: the largest sizeimage per plane, as for an
-	 * early backing. A failed bit-depth probe leaves that size unknown
-	 * (8-bit storage), so the allocation is refused. */
+	 * early backing. A codec that rejects the format (EINVAL) is skipped;
+	 * any other probe failure, a failed bit-depth probe included (8-bit
+	 * storage), leaves that size unknown, so the allocation is refused. */
 	for (unsigned int c = 0; c < ctx->decoder->nb_pixelformats; c++) {
 		uint32_t other = ctx->decoder->pixelformats[c];
 		struct v4l2_format other_out = ctx->output_format;
@@ -1172,18 +1182,20 @@ VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 			other_out.fmt.pix_mp.pixelformat = other;
 		else
 			other_out.fmt.pix.pixelformat = other;
-		if (probe_ioctl(fd, VIDIOC_S_FMT, &other_out) < 0)
+		ret = probe_ioctl(fd, VIDIOC_S_FMT, &other_out);
+		if (!ret)
+			ret = probe_set_bit_depth(fd, other, pixelformat,
+						  v4l2r_format_width(&ctx->output_format),
+						  v4l2r_format_height(&ctx->output_format));
+		if (!ret)
+			ret = probe_ioctl(fd, VIDIOC_S_FMT, &candidate);
+		if (ret == -EINVAL)
 			continue;
-		ret = probe_set_bit_depth(fd, other, pixelformat,
-					  v4l2r_format_width(&ctx->output_format),
-					  v4l2r_format_height(&ctx->output_format));
 		if (ret < 0) {
 			if (ret == -ENOMEM)
 				saw_enomem = true;
 			goto fail;
 		}
-		if (probe_ioctl(fd, VIDIOC_S_FMT, &candidate) < 0)
-			continue;
 		if (v4l2r_format_pixelformat(&candidate) != pixelformat ||
 		    v4l2r_format_width(&candidate) != v4l2r_format_width(capture) ||
 		    v4l2r_format_height(&candidate) != v4l2r_format_height(capture) ||
