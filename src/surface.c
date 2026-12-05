@@ -363,10 +363,11 @@ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
 
 /*
  * Apple AVD sizes the reference data it stores after the picture from the bit
- * depth of the last SPS, not from the CAPTURE pixel format: P010 set before any
- * SPS gets 8-bit sized storage, and once a 10-bit stream starts the decode
- * context rejects the exported buffer as too small. Give the probe instance a
- * 10-bit SPS of the requested size before sizing a P010 CAPTURE format.
+ * depth of the last SPS or AV1 sequence header, not from the CAPTURE pixel
+ * format: P010 set before any of them gets 8-bit sized storage, and once a
+ * 10-bit stream starts the decode context rejects the exported buffer as too
+ * small. Give the probe instance a 10-bit SPS or sequence header of the
+ * requested size before sizing a P010 CAPTURE format.
  * Decoders that do not derive anything from the SPS here are unaffected, and a
  * rejected control is harmless: the probe goes on as before.
  */
@@ -379,6 +380,9 @@ static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
 #endif
 #if HAVE_V4L2_CTRL_HEVC
 	struct v4l2_ctrl_hevc_sps hevc = {0};
+#endif
+#if HAVE_V4L2_CTRL_AV1
+	struct v4l2_ctrl_av1_sequence av1 = {0};
 #endif
 	struct v4l2_ext_control control = {0};
 	struct v4l2_ext_controls controls = {
@@ -415,6 +419,20 @@ static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
 		control.id = V4L2_CID_STATELESS_HEVC_SPS;
 		control.ptr = &hevc;
 		control.size = sizeof(hevc);
+		break;
+#endif
+#if HAVE_V4L2_CTRL_AV1
+	case V4L2_PIX_FMT_AV1_FRAME:
+		/* Main profile 4:2:0, the only 10-bit AV1 that maps to P010. */
+		av1.seq_profile = 0;
+		av1.bit_depth = 10;
+		av1.flags = V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X |
+			    V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y;
+		av1.max_frame_width_minus_1 = width - 1;
+		av1.max_frame_height_minus_1 = height - 1;
+		control.id = V4L2_CID_STATELESS_AV1_SEQUENCE;
+		control.ptr = &av1;
+		control.size = sizeof(av1);
 		break;
 #endif
 	default:
