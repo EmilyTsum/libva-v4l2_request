@@ -282,6 +282,43 @@ The offset is visible in FFmpeg's [PPS parser](https://github.com/FFmpeg/FFmpeg/
 and [VA parameter construction](https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavcodec/vaapi_h264.c).
 This is a client compatibility setting, not a change to the VA-API or V4L2 parameter contract.
 
+### Apple Interchange output (experimental)
+
+`LIBVA_V4L2_APPLE_INTERCHANGE=1` lets the driver use the compressed Apple Interchange
+reference surface of the AVD decoder instead of the linear picture: AX03 in place of
+P010 and AX12 in place of NV12, when the kernel offers those CAPTURE formats (stock
+kernels do not). Without the variable, or when the decoder does not offer the format,
+nothing changes.
+
+A composed `vaExportSurfaceHandle()` then returns one object and one layer with two planes. The
+descriptor `fourcc` stays the VA surface format (`P010` or `NV12`); the layer format is
+`DRM_FORMAT_P030` (AX03) or `DRM_FORMAT_NV12` (AX12) with modifier
+`DRM_FORMAT_MOD_APPLE_INTERCHANGE` (`0x0c00000000000003`). Plane 0 starts at 0; plane 1
+(CbCr) starts after the luma data and luma metadata, each region aligned to 128 bytes
+(32x32 luma tiles of 1280 bytes for 10-bit and 1024 bytes for 8-bit; 16x16 CbCr tiles of
+640 and 512 bytes). The pitches are the nominal DRM minimum of the format, not the tile
+row stride: `DIV_ROUND_UP(width, 3) * 4` for both P030 planes (the CbCr plane is raised
+to its own DRM minimum for widths of 6k + 3), `width` and the width rounded up to even
+for NV12. At 7680x4320 10-bit this is CbCr offset 43,569,152, pitches
+10,240 and 10,240, layout end 64,829,440. With `VA_EXPORT_SURFACE_SEPARATE_LAYERS` (as
+Chrome asks) the same planes come back as two layers of one plane each: `DRM_FORMAT_R16`
+and `DRM_FORMAT_GR1616` (AX03) or `DRM_FORMAT_R8` and `DRM_FORMAT_GR88` (AX12), same
+offsets, pitches and modifier. Those pitches stay the AX03/AX12 nominal ones, below the
+minimum a linear `R16` or `GR1616` plane of that width needs (10,240 against 15,360 bytes at
+7680), so only an importer that knows the Interchange modifier can use these layers. Chrome
+reads only the descriptor `fourcc`, the plane offsets and pitches, and the modifier, and imports
+the frame as one `P010` image with that modifier. A decode context keeps the linear format for a
+monochrome picture, for an AV1 stream whose first picture uses superres, and when the
+Interchange CAPTURE size falls on another 32x32 tile grid than the picture. VA-API does
+not say whether an AV1 sequence allows superres, so a stream that starts without it
+and later codes a superres picture off the tile grid fails to decode that picture. A
+surface exported before a decode context exists gets the
+Interchange layout only when, on every decoder node, every codec that produces the
+linear format at the surface size also offers and produces its Interchange twin on the
+same tile grid; otherwise, or when a probe fails, it stays linear. These surfaces
+cannot be mapped: `vaDeriveImage()` and `vaGetImage()` fail. Use it only with a
+consumer that imports this modifier.
+
 ### Diagnostics
 
 Driver messages go to standard error as `libva-v4l2request: ...` lines. Set

@@ -1,3 +1,9 @@
+# These fixtures model the default linear export path. Clear the opt-in
+# Interchange switch for them only, so a value set in the caller's shell
+# does not change which path they take; every other test runs with it.
+linear_export_env = {'LIBVA_V4L2_APPLE_INTERCHANGE': ''}
+linear_export_failures = ['sweep-export', 'sweep-export-single', 'sweep-export-probes']
+
 failure_cleanup = executable('failure-cleanup', 'failure-cleanup.c', driver_sources,
   c_args: ['-UNDEBUG'],
   include_directories: [root_inc, include_directories('../src')],
@@ -40,7 +46,8 @@ foreach case : ['control', 'capture-queue', 'request-queue', 'dequeue-error', 'p
                 'converter-stale-ready', 'converter-eintr', 'converter-eagain',
                 'converter-source-eagain', 'sweep-export-probes', 'sweep-vpp-stride',
                 'rollback-error', 'poll-interrupt-deadline']
-  test('failure-' + case, failure_cleanup, args: [case], timeout: 15)
+  test('failure-' + case, failure_cleanup, args: [case], timeout: 15,
+    env: case in linear_export_failures ? linear_export_env : {})
 endforeach
 foreach case : ['normal', 'early-export', 'held-image']
   test('failure-churn-' + case, failure_cleanup, args: ['churn-' + case], timeout: 120)
@@ -297,7 +304,7 @@ if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1 and (conf.get('HAVE_V4L2_CTRL_H264') 
     include_directories: [root_inc, include_directories('../src')],
     dependencies: [libva_dep, libdrm_dep, threads_dep],
     link_args: ['-Wl,--wrap=ioctl'])
-  test('surface-probe', surface_probe, timeout: 10)
+  test('surface-probe', surface_probe, timeout: 10, env: linear_export_env)
 endif
 
 early_export_backing = executable('early-export-backing', 'early-export-backing.c', driver_sources,
@@ -305,7 +312,8 @@ early_export_backing = executable('early-export-backing', 'early-export-backing.
   include_directories: [root_inc, include_directories('../src')],
   dependencies: [libva_dep, libdrm_dep, threads_dep],
   link_args: ['-Wl,--wrap=ioctl'])
-test('early-export-backing', early_export_backing, timeout: 10)
+test('early-export-backing', early_export_backing, timeout: 10,
+  env: linear_export_env)
 
 python3 = find_program('python3')
 # Multi-process schedules: N worker processes of the stress harness
@@ -396,5 +404,22 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
       test('av1-reftrace-' + case + '-' + tracing, av1_reftrace,
            args: [case, tracing, meson.current_build_dir() / ('av1-' + case + '-' + tracing + '.controls')], timeout: 15)
     endforeach
+  endforeach
+  av1_tiles = executable('av1-tiles', 'av1-tiles.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'])
+  foreach case : ['order-params-first', 'order-params-first-repeat', 'order-data-first',
+                  'order-data-first-multi', 'order-data-first-repeat',
+                  'reject-data-data', 'reject-params-first-data-data', 'reject-trailing-data',
+                  'reject-data-only', 'reject-trailing-params', 'reject-range-data-first',
+                  'reject-range-offset', 'reject-range-params-first', 'reject-range-wrap',
+                  'geom-uniform-64', 'geom-uniform-128', 'geom-nonuniform-64',
+                  'geom-nonuniform-128', 'geom-uniform-impossible', 'geom-exhausted',
+                  'geom-raw-counts', 'geom-width', 'geom-area', 'geom-uniform-edge',
+                  'geom-superres', 'geom-end-picture', 'public-render-error',
+                  'submit-immediate', 'submit-deferred']
+    test('av1-tiles-' + case, av1_tiles, args: [case], timeout: 15)
   endforeach
 endif

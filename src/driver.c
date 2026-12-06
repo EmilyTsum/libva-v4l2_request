@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,24 @@
 #include <linux/v4l2-controls.h>
 
 #include <drm_fourcc.h>
+
+/* Apple vendor modifiers are missing from older libdrm headers. Spell the
+ * Interchange modifier out so it does not depend on the vendor macro. */
+#ifndef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+#define DRM_FORMAT_MOD_APPLE_INTERCHANGE ((UINT64_C(0x0c) << 56) | 3)
+#endif
+_Static_assert(DRM_FORMAT_MOD_APPLE_INTERCHANGE == UINT64_C(0x0c00000000000003),
+	       "Apple Interchange modifier");
+
+/* DRM_FORMAT_P030 is missing from older libdrm headers (2.4.101 lacks it).
+ * The AX03 entry uses its standard fourcc code either way, so Interchange
+ * output does not silently stay linear on such a build. */
+#ifdef DRM_FORMAT_P030
+#define V4L2R_DRM_FORMAT_P030 DRM_FORMAT_P030
+#else
+#define V4L2R_DRM_FORMAT_P030 fourcc_code('P', '0', '3', '0')
+#endif
+_Static_assert(V4L2R_DRM_FORMAT_P030 == 0x30333050, "DRM P030 fourcc");
 
 #include "v4l2_request.h"
 
@@ -47,6 +66,22 @@ bool v4l2r_trace_enabled(void)
 {
 	pthread_once(&trace_once, trace_init);
 	return trace_enabled;
+}
+
+static pthread_once_t interchange_once = PTHREAD_ONCE_INIT;
+static bool interchange_enabled;
+
+static void interchange_init(void)
+{
+	const char *value = getenv("LIBVA_V4L2_APPLE_INTERCHANGE");
+
+	interchange_enabled = value && !strcmp(value, "1");
+}
+
+bool v4l2r_interchange_enabled(void)
+{
+	pthread_once(&interchange_once, interchange_init);
+	return interchange_enabled;
 }
 
 void v4l2r_trace(const char *fmt, ...)
@@ -151,63 +186,106 @@ unsigned int v4l2r_profile_rt_format(VAProfile profile)
 
 static const struct v4l2r_format_info format_infos[] = {
 	{ V4L2_PIX_FMT_NV12, DRM_FORMAT_NV12, DRM_FORMAT_MOD_LINEAR,
-	  VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, 8, true },
+	  VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, 8, true, false },
 #if defined(V4L2_PIX_FMT_NV12_32L32)
 	{ V4L2_PIX_FMT_NV12_32L32, DRM_FORMAT_NV12, DRM_FORMAT_MOD_ALLWINNER_TILED,
-	  0, VA_RT_FORMAT_YUV420, 8, false },
+	  0, VA_RT_FORMAT_YUV420, 8, false, false },
 #endif
 #if defined(V4L2_PIX_FMT_NV15) && defined(DRM_FORMAT_NV15)
 	{ V4L2_PIX_FMT_NV15, DRM_FORMAT_NV15, DRM_FORMAT_MOD_LINEAR,
-	  0, VA_RT_FORMAT_YUV420_10, 10, false },
+	  0, VA_RT_FORMAT_YUV420_10, 10, false, false },
 #endif
 	{ V4L2_PIX_FMT_NV16, DRM_FORMAT_NV16, DRM_FORMAT_MOD_LINEAR,
-	  0, VA_RT_FORMAT_YUV422, 8, true },
+	  0, VA_RT_FORMAT_YUV422, 8, true, false },
 #if defined(V4L2_PIX_FMT_NV20) && defined(DRM_FORMAT_NV20)
 	{ V4L2_PIX_FMT_NV20, DRM_FORMAT_NV20, DRM_FORMAT_MOD_LINEAR,
-	  0, VA_RT_FORMAT_YUV422_10, 10, false },
+	  0, VA_RT_FORMAT_YUV422_10, 10, false, false },
 #endif
 #if defined(V4L2_PIX_FMT_P010) && defined(DRM_FORMAT_P010)
 	{ V4L2_PIX_FMT_P010, DRM_FORMAT_P010, DRM_FORMAT_MOD_LINEAR,
-	  VA_FOURCC_P010, VA_RT_FORMAT_YUV420_10, 10, true },
+	  VA_FOURCC_P010, VA_RT_FORMAT_YUV420_10, 10, true, false },
 #endif
 #if defined(V4L2_PIX_FMT_NV12MT_COL128) && defined(V4L2_PIX_FMT_NV12MT_10_COL128)
 	{ V4L2_PIX_FMT_NV12MT_COL128, DRM_FORMAT_NV12, DRM_FORMAT_MOD_BROADCOM_SAND128,
-	  0, VA_RT_FORMAT_YUV420, 8, false },
+	  0, VA_RT_FORMAT_YUV420, 8, false, false },
 #if defined(DRM_FORMAT_P030)
 	{ V4L2_PIX_FMT_NV12MT_10_COL128, DRM_FORMAT_P030, DRM_FORMAT_MOD_BROADCOM_SAND128,
-	  0, VA_RT_FORMAT_YUV420_10, 10, false },
+	  0, VA_RT_FORMAT_YUV420_10, 10, false, false },
 #endif
 #endif
 #if defined(V4L2_PIX_FMT_NV12_COL128) && defined(V4L2_PIX_FMT_NV12_10_COL128)
 	{ V4L2_PIX_FMT_NV12_COL128, DRM_FORMAT_NV12, DRM_FORMAT_MOD_BROADCOM_SAND128,
-	  0, VA_RT_FORMAT_YUV420, 8, false },
+	  0, VA_RT_FORMAT_YUV420, 8, false, false },
 #if defined(DRM_FORMAT_P030)
 	{ V4L2_PIX_FMT_NV12_10_COL128, DRM_FORMAT_P030, DRM_FORMAT_MOD_BROADCOM_SAND128,
-	  0, VA_RT_FORMAT_YUV420_10, 10, false },
+	  0, VA_RT_FORMAT_YUV420_10, 10, false, false },
 #endif
 #endif
+	/* Apple AVD Interchange: hidden unless v4l2r_interchange_enabled().
+	 * Not mappable as a VA image and never sent through the converter. */
+	{ V4L2_PIX_FMT_APPLE_AX12, DRM_FORMAT_NV12, DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+	  0, VA_RT_FORMAT_YUV420, 8, false, true },
+	{ V4L2_PIX_FMT_APPLE_AX03, V4L2R_DRM_FORMAT_P030,
+	  DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+	  0, VA_RT_FORMAT_YUV420_10, 10, false, true },
 #if defined(V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT)
 	{ V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT, DRM_FORMAT_YUV420_8BIT,
 	  DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
 				  AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_SPLIT),
-	  0, VA_RT_FORMAT_YUV420, 8, false },
+	  0, VA_RT_FORMAT_YUV420, 8, false, false },
 #endif
 #if defined(V4L2_PIX_FMT_YUV420_10_AFBC_16X16_SPLIT)
 	{ V4L2_PIX_FMT_YUV420_10_AFBC_16X16_SPLIT, DRM_FORMAT_YUV420_10BIT,
 	  DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
 				  AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_SPLIT),
-	  0, VA_RT_FORMAT_YUV420_10, 10, false },
+	  0, VA_RT_FORMAT_YUV420_10, 10, false, false },
 #endif
 };
 
 const struct v4l2r_format_info *v4l2r_format_by_pixelformat(uint32_t pixelformat)
 {
 	for (unsigned int i = 0; i < sizeof(format_infos) / sizeof(format_infos[0]); i++) {
-		if (format_infos[i].pixelformat == pixelformat)
-			return &format_infos[i];
+		if (format_infos[i].pixelformat != pixelformat)
+			continue;
+		if (format_infos[i].interchange && !v4l2r_interchange_enabled())
+			return NULL;
+		return &format_infos[i];
 	}
 
 	return NULL;
+}
+
+uint32_t v4l2r_interchange_twin(uint32_t linear_pixelformat)
+{
+	uint32_t twin = 0;
+
+	if (!v4l2r_interchange_enabled())
+		return 0;
+
+	if (linear_pixelformat == V4L2_PIX_FMT_NV12)
+		twin = V4L2_PIX_FMT_APPLE_AX12;
+#if HAVE_V4L2_PIX_FMT_P010
+	else if (linear_pixelformat == V4L2_PIX_FMT_P010)
+		twin = V4L2_PIX_FMT_APPLE_AX03;
+#endif
+
+	/* Only twins the format table can export. */
+	return twin && v4l2r_format_by_pixelformat(twin) ? twin : 0;
+}
+
+bool v4l2r_capture_offers(int fd, uint32_t type, uint32_t pixelformat)
+{
+	struct v4l2_fmtdesc fmtdesc = {
+		.type = type,
+	};
+
+	while (ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
+		if (fmtdesc.pixelformat == pixelformat)
+			return true;
+		fmtdesc.index++;
+	}
+
+	return false;
 }
 
 const struct v4l2r_format_info *v4l2r_capture_format_info(struct v4l2r_context *ctx)
@@ -569,7 +647,7 @@ static bool video_device_is_converter(const char *path,
 			fmtdesc.pixelformat;
 
 		/* Only useful if it reads a format we cannot hand out. */
-		if (info && !info->va_fourcc)
+		if (info && !info->va_fourcc && !info->interchange)
 			src_convertible = true;
 
 		fmtdesc.index++;

@@ -26,6 +26,18 @@
 #define AV1_KEY_FRAME		0
 #define AV1_INTRA_ONLY_FRAME	2
 #define AV1_SUPERRES_NUM	8
+#define AV1_SUPERRES_DENOM_MIN	9
+#define AV1_SUPERRES_DENOM_MAX	16
+/* AV1 spec section 3: largest tile in luma samples. */
+#define AV1_MAX_TILE_WIDTH	4096u
+#define AV1_MAX_TILE_AREA	(4096u * 2304u)
+
+/* How a picture pairs slice data with slice parameters (see av1_context). */
+enum av1_slice_order {
+	AV1_ORDER_UNKNOWN,
+	AV1_ORDER_PARAMS_FIRST,
+	AV1_ORDER_DATA_FIRST,
+};
 
 struct av1_context {
 	bool has_film_grain;
@@ -45,6 +57,25 @@ struct av1_context {
 	unsigned int nb_va_slices;
 	unsigned int alloc_va_slices;
 	unsigned int slices_consumed;
+
+	/*
+	 * Slice data and parameter pairing. FFmpeg sends each group's
+	 * parameters before its data. Chrome sends the whole frame's data and
+	 * then one parameter buffer per tile; those parameters bind to the data
+	 * buffer as they arrive, until the next data buffer. The first data
+	 * buffer of a picture fixes the order for the whole picture: once a
+	 * picture mixes them, a parameter buffer between two data buffers could
+	 * describe either, so that is rejected rather than guessed from byte
+	 * ranges. In data-first order every data buffer needs at least one
+	 * parameter buffer before the next data buffer or EndPicture.
+	 */
+	enum av1_slice_order order;
+	bool data_matched;
+	uint32_t data_base;
+	size_t data_bytes;
+
+	/* Picture parameters that cannot be decoded (tile geometry). */
+	VAStatus pic_status;
 
 	/*
 	 * One-frame submission deferral. refresh_frame_flags (which DPB slots
@@ -162,7 +193,95 @@ static int av1_relative_dist(int a, int b, unsigned int order_hint_bits)
 	return (diff & (m - 1)) - (diff & m);
 }
 
-static void av1_fill_frame(struct v4l2r_context *ctx)
+/* AV1 tile_log2() (spec 5.9.15): the smallest k with blk_size << k >= target. */
+static unsigned int av1_tile_log2(uint32_t blk_size, uint32_t target)
+{
+	unsigned int k = 0;
+
+	while ((blk_size << k) < target)
+		k++;
+	return k;
+}
+
+/*
+ * Uniform spacing: VA carries the tile count, not the TileColsLog2 or
+ * TileRowsLog2 the spec spaces uniform tiles by. Find the log2 in
+ * [min_log2, max_log2] whose tile size gives that count over sbs superblocks.
+ * Within that range each log2 gives a different count, so the match is
+ * unique. *size receives the tile size in superblocks.
+ */
+static bool av1_uniform_log2(unsigned int tiles, uint32_t sbs,
+			     unsigned int min_log2, unsigned int max_log2,
+			     unsigned int *log2, uint32_t *size)
+{
+	if (!sbs)
+		return false;
+
+	for (unsigned int k = min_log2; k <= max_log2; k++) {
+		uint32_t s = (sbs + (1u << k) - 1) >> k;
+
+		if ((sbs + s - 1) / s == tiles) {
+			*log2 = k;
+			*size = s;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Tile starts and sizes for one dimension (AV1 5.9.15 tile_info()), in MI
+ * units and superblocks. VA-API leaves width/height_in_sbs_minus_1 to the
+ * driver when uniform_tile_spacing_flag is set and does not require the last
+ * tile's size otherwise; Chrome fills neither. The kernel needs every size, so
+ * derive them from the frame size: uniform_sbs is the uniform tile size, or 0
+ * for explicit sizes from va_sbs_minus_1 with the last tile taking the rest.
+ *
+ * Returns false when an explicit size, including the derived last one, is
+ * outside [1, max_sbs], or leaves a later tile without a superblock. *largest
+ * receives the largest tile size in superblocks.
+ */
+static bool av1_fill_tile_dim(unsigned int tiles, uint32_t mi_size,
+			      unsigned int sb_shift, uint32_t uniform_sbs,
+			      const uint16_t *va_sbs_minus_1, uint32_t max_sbs,
+			      uint32_t *mi_starts, uint32_t *sbs_minus_1,
+			      uint32_t *largest)
+{
+	uint32_t sbs = (mi_size + (1u << sb_shift) - 1) >> sb_shift;
+	uint32_t start = 0;
+
+	*largest = 0;
+	if (!tiles || tiles > V4L2_AV1_MAX_TILE_COLS || tiles > sbs)
+		return false;
+
+	for (unsigned int i = 0; i < tiles; i++) {
+		/* Every tile after this one needs at least one superblock;
+		 * tiles <= sbs keeps this from wrapping. */
+		uint32_t room = sbs - start - (tiles - 1 - i);
+		uint32_t size;
+
+		if (uniform_sbs)
+			size = uniform_sbs < sbs - start ? uniform_sbs :
+							   sbs - start;
+		else if (i + 1 < tiles)
+			size = va_sbs_minus_1[i] + 1u;
+		else
+			size = sbs - start;
+		if (size > room || (!uniform_sbs && size > max_sbs))
+			return false;
+
+		mi_starts[i] = start << sb_shift;
+		sbs_minus_1[i] = size - 1;
+		if (size > *largest)
+			*largest = size;
+		start += size;
+	}
+	mi_starts[tiles] = mi_size;
+
+	return true;
+}
+
+static VAStatus av1_fill_frame(struct v4l2r_context *ctx)
 {
 	struct av1_context *codec = ctx->codec_priv;
 	const VADecPictureParameterBufferAV1 *pic = &codec->va_pic;
@@ -173,20 +292,33 @@ static void av1_fill_frame(struct v4l2r_context *ctx)
 	/* Superblock size in units of 4x4 mode info blocks (log2). */
 	unsigned int sb_shift =
 		pic->seq_info_fields.fields.use_128x128_superblock ? 5 : 4;
-	uint32_t mi_start;
-	/* tile_cols/tile_rows are client-supplied uint8_t; clamp to the control
-	 * array bounds so the loops and terminator stores below cannot run off
-	 * the end of tile_info on a malformed frame. */
-	unsigned int tile_cols = pic->tile_cols <= V4L2_AV1_MAX_TILE_COLS ?
-				 pic->tile_cols : V4L2_AV1_MAX_TILE_COLS;
-	unsigned int tile_rows = pic->tile_rows <= V4L2_AV1_MAX_TILE_ROWS ?
-				 pic->tile_rows : V4L2_AV1_MAX_TILE_ROWS;
+	/* Superblock edge in luma samples (log2). */
+	unsigned int sb_size = sb_shift + 2;
+	/* tile_cols/tile_rows are client-supplied uint8_t: reject counts the
+	 * control arrays or the AV1 syntax cannot hold before using them. */
+	unsigned int tile_cols = pic->tile_cols;
+	unsigned int tile_rows = pic->tile_rows;
+	uint32_t widest, tallest;
+	uint32_t mi_cols, mi_rows, sb_cols, sb_rows;
+	uint32_t max_width_sb, max_area_sb;
+	unsigned int min_log2_cols, max_log2_cols, max_log2_rows, min_log2_tiles;
 
-	if (pic->pic_info_fields.bits.use_superres &&
-	    pic->superres_scale_denominator > AV1_SUPERRES_NUM)
+	if (!tile_cols || tile_cols > V4L2_AV1_MAX_TILE_COLS ||
+	    !tile_rows || tile_rows > V4L2_AV1_MAX_TILE_ROWS ||
+	    tile_cols * tile_rows > V4L2_AV1_MAX_TILE_COUNT ||
+	    pic->context_update_tile_id >= tile_cols * tile_rows)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	if (pic->pic_info_fields.bits.use_superres) {
+		if (pic->superres_scale_denominator < AV1_SUPERRES_DENOM_MIN ||
+		    pic->superres_scale_denominator > AV1_SUPERRES_DENOM_MAX)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
 		frame_width = (upscaled_width * AV1_SUPERRES_NUM +
 			       pic->superres_scale_denominator / 2) /
 			      pic->superres_scale_denominator;
+	}
+	if (!frame_width || !frame_height)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	*frame = (struct v4l2_ctrl_av1_frame) {
 		.tile_info = {
@@ -292,32 +424,74 @@ static void av1_fill_frame(struct v4l2r_context *ctx)
 	if (pic->pic_info_fields.bits.uniform_tile_spacing_flag)
 		frame->tile_info.flags |= V4L2_AV1_TILE_INFO_FLAG_UNIFORM_TILE_SPACING;
 
-	/* VA carries at most 63 explicit tile dimensions (width/height_in_sbs
-	 * arrays); the final tile size is derived from the mi_*_starts
-	 * terminator, so bound the reads to the VA array size. */
-	mi_start = 0;
-	for (unsigned int i = 0; i < tile_cols; i++) {
-		frame->tile_info.mi_col_starts[i] = mi_start;
-		if (i < 63) {
-			frame->tile_info.width_in_sbs_minus_1[i] =
-				pic->width_in_sbs_minus_1[i];
-			mi_start += (pic->width_in_sbs_minus_1[i] + 1) << sb_shift;
-		}
-	}
-	frame->tile_info.mi_col_starts[tile_cols] =
-		2 * ((frame_width + 7) >> 3);
+	/*
+	 * AV1 5.9.15 tile_info(): the tile layouts the syntax can express for
+	 * this frame size. Uniform spacing takes TileColsLog2 from
+	 * [minLog2TileCols, maxLog2TileCols] and TileRowsLog2 from
+	 * [max(minLog2Tiles - TileColsLog2, 0), maxLog2TileRows]; explicit
+	 * spacing bounds every column by MAX_TILE_WIDTH and every row by the
+	 * height the frame area budget leaves for the widest column.
+	 */
+	mi_cols = 2 * ((frame_width + 7) >> 3);
+	mi_rows = 2 * ((frame_height + 7) >> 3);
+	sb_cols = (mi_cols + (1u << sb_shift) - 1) >> sb_shift;
+	sb_rows = (mi_rows + (1u << sb_shift) - 1) >> sb_shift;
+	if (!sb_cols || !sb_rows)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	max_width_sb = AV1_MAX_TILE_WIDTH >> sb_size;
+	max_area_sb = AV1_MAX_TILE_AREA >> (2 * sb_size);
+	min_log2_cols = av1_tile_log2(max_width_sb, sb_cols);
+	max_log2_cols = av1_tile_log2(1, sb_cols < V4L2_AV1_MAX_TILE_COLS ?
+					 sb_cols : V4L2_AV1_MAX_TILE_COLS);
+	max_log2_rows = av1_tile_log2(1, sb_rows < V4L2_AV1_MAX_TILE_ROWS ?
+					 sb_rows : V4L2_AV1_MAX_TILE_ROWS);
+	min_log2_tiles = av1_tile_log2(max_area_sb, sb_cols * sb_rows);
+	if (min_log2_tiles < min_log2_cols)
+		min_log2_tiles = min_log2_cols;
 
-	mi_start = 0;
-	for (unsigned int i = 0; i < tile_rows; i++) {
-		frame->tile_info.mi_row_starts[i] = mi_start;
-		if (i < 63) {
-			frame->tile_info.height_in_sbs_minus_1[i] =
-				pic->height_in_sbs_minus_1[i];
-			mi_start += (pic->height_in_sbs_minus_1[i] + 1) << sb_shift;
-		}
+	if (pic->pic_info_fields.bits.uniform_tile_spacing_flag) {
+		unsigned int cols_log2, rows_log2;
+		uint32_t col_sbs, row_sbs;
+
+		if (!av1_uniform_log2(tile_cols, sb_cols, min_log2_cols,
+				      max_log2_cols, &cols_log2, &col_sbs) ||
+		    !av1_uniform_log2(tile_rows, sb_rows,
+				      min_log2_tiles > cols_log2 ?
+				      min_log2_tiles - cols_log2 : 0,
+				      max_log2_rows, &rows_log2, &row_sbs) ||
+		    !av1_fill_tile_dim(tile_cols, mi_cols, sb_shift, col_sbs,
+				       NULL, 0, frame->tile_info.mi_col_starts,
+				       frame->tile_info.width_in_sbs_minus_1,
+				       &widest) ||
+		    !av1_fill_tile_dim(tile_rows, mi_rows, sb_shift, row_sbs,
+				       NULL, 0, frame->tile_info.mi_row_starts,
+				       frame->tile_info.height_in_sbs_minus_1,
+				       &tallest))
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+	} else {
+		uint32_t area_sb, max_height_sb;
+
+		if (!av1_fill_tile_dim(tile_cols, mi_cols, sb_shift, 0,
+				       pic->width_in_sbs_minus_1, max_width_sb,
+				       frame->tile_info.mi_col_starts,
+				       frame->tile_info.width_in_sbs_minus_1,
+				       &widest))
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+		area_sb = sb_rows * sb_cols;
+		if (min_log2_tiles)
+			area_sb >>= min_log2_tiles + 1;
+		max_height_sb = area_sb / widest;
+		if (!max_height_sb)
+			max_height_sb = 1;
+
+		if (!av1_fill_tile_dim(tile_rows, mi_rows, sb_shift, 0,
+				       pic->height_in_sbs_minus_1, max_height_sb,
+				       frame->tile_info.mi_row_starts,
+				       frame->tile_info.height_in_sbs_minus_1,
+				       &tallest))
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
 	}
-	frame->tile_info.mi_row_starts[tile_rows] =
-		2 * ((frame_height + 7) >> 3);
 
 	if (pic->qmatrix_fields.bits.using_qmatrix)
 		frame->quantization.flags |= V4L2_AV1_QUANTIZATION_FLAG_USING_QMATRIX;
@@ -398,9 +572,31 @@ static void av1_fill_frame(struct v4l2r_context *ctx)
 				V4L2_AV1_GLOBAL_MOTION_FLAG_IS_TRANSLATION;
 	}
 
+	/*
+	 * The decoding process reads only the slots ref_frame_idx names: pixels,
+	 * motion fields, CDFs and the segmentation map all come from
+	 * ref_frame_idx[] (primary_ref_frame indexes it too). Intra frames read
+	 * no pixels, but with order hints or reference motion vectors enabled
+	 * the driver may still pick motion field references among those slots,
+	 * and a supplied primary reference gives the segmentation map, so count
+	 * them. The other slots only carry their identities, so a decode into
+	 * one of those buffers need not wait for this frame.
+	 */
+	unsigned int read_slots = 0;
+
+	if ((pic->pic_info_fields.bits.frame_type != AV1_KEY_FRAME &&
+	     pic->pic_info_fields.bits.frame_type != AV1_INTRA_ONLY_FRAME) ||
+	    pic->seq_info_fields.fields.enable_order_hint ||
+	    pic->pic_info_fields.bits.use_ref_frame_mvs)
+		for (int i = 0; i < 7; i++)
+			read_slots |= 1u << (pic->ref_frame_idx[i] & 7);
+	if (pic->primary_ref_frame < 7)
+		read_slots |= 1u << (pic->ref_frame_idx[pic->primary_ref_frame] & 7);
+
 	for (int i = 0; i < V4L2_AV1_TOTAL_REFS_PER_FRAME; i++) {
-		frame->reference_frame_ts[i] =
-			v4l2r_surface_timestamp(ctx, pic->ref_frame_map[i]);
+		frame->reference_frame_ts[i] = (read_slots & (1u << i)) ?
+			v4l2r_surface_timestamp(ctx, pic->ref_frame_map[i]) :
+			v4l2r_surface_timestamp_unread(ctx, pic->ref_frame_map[i]);
 
 		/* Order hints are tracked per surface as frames complete;
 		 * VA-API does not transport them. */
@@ -507,6 +703,8 @@ static void av1_fill_frame(struct v4l2r_context *ctx)
 			}
 		}
 	}
+
+	return VA_STATUS_SUCCESS;
 }
 
 static void av1_fill_film_grain(struct av1_context *codec)
@@ -621,6 +819,9 @@ static VAStatus av1_begin_picture(struct v4l2r_context *ctx)
 	codec->num_tiles = 0;
 	codec->nb_va_slices = 0;
 	codec->slices_consumed = 0;
+	codec->order = AV1_ORDER_UNKNOWN;
+	codec->data_matched = false;
+	codec->pic_status = VA_STATUS_SUCCESS;
 
 	return VA_STATUS_SUCCESS;
 }
@@ -647,13 +848,13 @@ static VAStatus av1_store_slice_params(struct av1_context *codec,
 	return VA_STATUS_SUCCESS;
 }
 
-static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
-				  struct v4l2r_buffer *buf)
+/* Turn the stored slice parameters into tile entries for the data buffer
+ * that starts at OUTPUT offset base and holds bytes bytes. */
+static VAStatus av1_bind_tiles(struct v4l2r_context *ctx, uint32_t base,
+			       size_t bytes)
 {
 	struct av1_context *codec = ctx->codec_priv;
-	uint32_t base = ctx->pic.output ? ctx->pic.output->bytesused : 0;
 	unsigned int pending = codec->nb_va_slices - codec->slices_consumed;
-	VAStatus status;
 
 	if (codec->num_tiles + pending > V4L2_AV1_MAX_TILE_COUNT)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
@@ -667,6 +868,11 @@ static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
 		const VASliceParameterBufferAV1 *va_slice =
 			&codec->va_slices[codec->slices_consumed];
 
+		if (va_slice->slice_data_offset > bytes ||
+		    va_slice->slice_data_size >
+		    bytes - va_slice->slice_data_offset)
+			return VA_STATUS_ERROR_INVALID_BUFFER;
+
 		codec->tiles[codec->num_tiles] =
 			(struct v4l2_ctrl_av1_tile_group_entry) {
 			.tile_offset = base + va_slice->slice_data_offset,
@@ -679,13 +885,49 @@ static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
 		codec->slices_consumed++;
 	}
 
-	status = v4l2r_append_output(ctx, buf->data,
-				     (size_t)buf->element_size *
-				     buf->nb_elements);
-	if (status != VA_STATUS_SUCCESS)
-		return status;
-
 	return VA_STATUS_SUCCESS;
+}
+
+static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
+				  struct v4l2r_buffer *buf)
+{
+	struct av1_context *codec = ctx->codec_priv;
+	uint32_t base = ctx->pic.output ? ctx->pic.output->bytesused : 0;
+	size_t bytes = (size_t)buf->element_size * buf->nb_elements;
+	bool pending = codec->slices_consumed < codec->nb_va_slices;
+	VAStatus status;
+
+	switch (codec->order) {
+	case AV1_ORDER_UNKNOWN:
+		codec->order = pending ? AV1_ORDER_PARAMS_FIRST :
+					 AV1_ORDER_DATA_FIRST;
+		break;
+	case AV1_ORDER_PARAMS_FIRST:
+		/* A data buffer with no parameters before it: a second data
+		 * buffer in a row, or a switch to data-first order. */
+		if (!pending)
+			return VA_STATUS_ERROR_INVALID_BUFFER;
+		break;
+	case AV1_ORDER_DATA_FIRST:
+		/* The previous data buffer got no parameters. Parameters bind
+		 * as they arrive here, so pending ones mean a switch to
+		 * parameters-first order. */
+		if (!codec->data_matched || pending)
+			return VA_STATUS_ERROR_INVALID_BUFFER;
+		break;
+	}
+
+	if (codec->order == AV1_ORDER_DATA_FIRST) {
+		codec->data_base = base;
+		codec->data_bytes = bytes;
+		codec->data_matched = false;
+	} else {
+		status = av1_bind_tiles(ctx, base, bytes);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
+
+	return v4l2r_append_output(ctx, buf->data, bytes);
 }
 
 /*
@@ -880,15 +1122,28 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 				return status;
 		}
 		av1_fill_sequence(codec);
-		av1_fill_frame(ctx);
+		codec->pic_status = av1_fill_frame(ctx);
+		if (codec->pic_status != VA_STATUS_SUCCESS)
+			return codec->pic_status;
 		VAStatus status = av1_validate_primary(ctx);
 		if (status != VA_STATUS_SUCCESS)
 			return status;
 		if (codec->has_film_grain)
 			av1_fill_film_grain(codec);
 		return VA_STATUS_SUCCESS;
-	case VASliceParameterBufferType:
-		return av1_store_slice_params(codec, buf);
+	case VASliceParameterBufferType: {
+		VAStatus status = av1_store_slice_params(codec, buf);
+
+		/* Data-first order: these parameters describe the latest data
+		 * buffer. Otherwise they wait for the data buffer after them. */
+		if (status != VA_STATUS_SUCCESS ||
+		    codec->order != AV1_ORDER_DATA_FIRST)
+			return status;
+		status = av1_bind_tiles(ctx, codec->data_base, codec->data_bytes);
+		if (status == VA_STATUS_SUCCESS && buf->nb_elements)
+			codec->data_matched = true;
+		return status;
+	}
 	case VASliceDataBufferType:
 		if (!codec->have_pic)
 			return VA_STATUS_ERROR_OPERATION_FAILED;
@@ -902,7 +1157,13 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 {
 	struct av1_context *codec = ctx->codec_priv;
 
-	if (!codec->have_pic || !codec->num_tiles)
+	if (codec->pic_status != VA_STATUS_SUCCESS)
+		return codec->pic_status;
+	/* The last data-first buffer never got its parameters. */
+	if (codec->order == AV1_ORDER_DATA_FIRST && !codec->data_matched)
+		return VA_STATUS_ERROR_INVALID_BUFFER;
+	if (!codec->have_pic || !codec->num_tiles ||
+	    codec->slices_consumed != codec->nb_va_slices)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	/* Normally the previous frame was submitted when this frame's picture
@@ -945,6 +1206,14 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 		ctx->pic.target->ctx = ctx;
 		ctx->pic.target->status = VASurfaceRendering;
 	}
+
+	/* AVD picks AV1 references by timestamp and never reads
+	 * refresh_frame_flags, so holding the frame gains nothing there. Chrome
+	 * shows its surfaces without vaSyncSurface, so a held frame (the last
+	 * one, or the one shown after a seek) would be shown before it was
+	 * queued. Submit it now. */
+	if (ctx->av1_submit_at_end)
+		return av1_submit_pending(ctx, codec->pend_fallback);
 
 	return VA_STATUS_SUCCESS;
 }

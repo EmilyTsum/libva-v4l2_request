@@ -60,6 +60,12 @@ static inline uint64_t v4l2r_now_ns(void)
 #define V4L2R_MAX_DECODERS		8
 #define V4L2R_MAX_PIXELFORMATS		16
 
+/* Read-only AVD control: the driver orders reuse of an AV1 reference
+ * buffer after every earlier frame that reads it. */
+#ifndef V4L2_CID_APPLE_AVD_AV1_REF_REUSE
+#define V4L2_CID_APPLE_AVD_AV1_REF_REUSE	(V4L2_CID_USER_BASE + 0x1240)
+#endif
+
 /* Number of OUTPUT (bitstream) buffers in the per-context circular queue. */
 #define V4L2R_OUTPUT_BUFFERS		4
 /* Largest CAPTURE buffer count we can track in the queued bitmask. With a
@@ -72,6 +78,20 @@ static inline uint64_t v4l2r_now_ns(void)
 
 /* In-flight job slots on the format converter, per decode context. */
 #define V4L2R_CONVERT_SLOTS		4
+
+/*
+ * Apple Interchange CAPTURE formats of the AVD decoder: the compressed,
+ * tiled reference surface (Y data, Y metadata, CbCr data, CbCr metadata in
+ * one buffer). Not in released UAPI headers yet. Note that the unrelated
+ * V4L2_PIX_FMT_NV12_10BE_8L128 is the big-endian 'AX12' code, a different
+ * value from the little-endian code here.
+ */
+#ifndef V4L2_PIX_FMT_APPLE_AX12
+#define V4L2_PIX_FMT_APPLE_AX12		v4l2_fourcc('A', 'X', '1', '2')
+#endif
+#ifndef V4L2_PIX_FMT_APPLE_AX03
+#define V4L2_PIX_FMT_APPLE_AX03		v4l2_fourcc('A', 'X', '0', '3')
+#endif
 
 #define V4L2R_ID_OFFSET_CONFIG		0x01000000
 #define V4L2R_ID_OFFSET_CONTEXT		0x02000000
@@ -316,6 +336,10 @@ struct v4l2r_frame_view {
 /* Allocate standalone backing sized like the surface itself. */
 VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 				     struct v4l2r_surface *surface);
+struct v4l2r_context;
+/* Allocate standalone backing with the negotiated CAPTURE format of ctx. */
+VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
+					     struct v4l2r_surface *surface);
 
 /* Resolve the memory view of a surface, allocating standalone backing
  * for unbound surfaces on demand. */
@@ -400,7 +424,16 @@ struct v4l2r_context {
 
 	int video_fd;
 	int media_fd;
+	/* The node video_fd was opened from; NULL for VPP contexts. */
+	const struct v4l2r_decoder *decoder;
 	bool is_avd;
+	/* AV1: queue each frame at EndPicture instead of holding it until the
+	 * next frame (the decoder ignores refresh_frame_flags). */
+	bool av1_submit_at_end;
+	/* The driver itself holds a frame until no earlier frame still
+	 * reads its target buffer, so binding a CAPTURE buffer need not wait
+	 * for the frames that reference it (V4L2_CID_APPLE_AVD_AV1_REF_REUSE). */
+	bool ref_reuse_ordered;
 
 	unsigned int picture_width;
 	unsigned int picture_height;
@@ -706,9 +739,23 @@ struct v4l2r_format_info {
 	unsigned int rt_format;
 	unsigned int bit_depth;
 	bool linear;			/* mappable for DeriveImage/GetImage */
+	bool interchange;		/* Apple Interchange, see below */
 };
 
 const struct v4l2r_format_info *v4l2r_format_by_pixelformat(uint32_t pixelformat);
+
+/*
+ * Apple Interchange output is opt-in: LIBVA_V4L2_APPLE_INTERCHANGE=1. Without
+ * it the Interchange formats are unknown to the driver and every client gets
+ * the linear formats as before. With it, the AVD Interchange twin of the
+ * selected linear format (AX03 for P010, AX12 for NV12) is used when the
+ * decoder offers it, and exported with DRM_FORMAT_MOD_APPLE_INTERCHANGE.
+ * v4l2r_interchange_twin() returns 0 when disabled or when there is none.
+ */
+bool v4l2r_interchange_enabled(void);
+uint32_t v4l2r_interchange_twin(uint32_t linear_pixelformat);
+/* Whether VIDIOC_ENUM_FMT of queue type on fd lists pixelformat now. */
+bool v4l2r_capture_offers(int fd, uint32_t type, uint32_t pixelformat);
 const struct v4l2r_format_info *v4l2r_capture_format_info(struct v4l2r_context *ctx);
 
 /* --- decode engine (decode.c) --- */
@@ -725,6 +772,11 @@ static inline uint64_t v4l2r_capture_index_timestamp(int index)
 /* Timestamp of a usable reference buffer in this decoder context.
  * Returns 0 for missing, foreign, detached or known-failed references. */
 uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id);
+/* The same lookup for a buffer the frame being assembled names but does not
+ * read, for example a DPB slot no reference index selects. Its reuse is not
+ * gated on that frame. */
+uint64_t v4l2r_surface_timestamp_unread(struct v4l2r_context *ctx,
+					VASurfaceID id);
 
 int v4l2r_set_controls(struct v4l2r_context *ctx, int request_fd,
 		       struct v4l2_ext_control *controls, unsigned int count);
