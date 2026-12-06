@@ -316,7 +316,14 @@ jobs:
           json.dump(keep, open('build-sa/compile_commands_src.json', 'w'))
           print('cppcheck scope: %d driver translation units' % len(keep))
           PY
+          # System headers are not parsed (missingIncludeSystem), so cppcheck
+          # cannot evaluate the driver's #if VA_CHECK_VERSION(...) guards and
+          # stops with syntaxError. Pre-include libva's own version header so
+          # the guards evaluate against the installed libva, as the compiler does.
+          va_version="$(pkg-config --variable=includedir libva)/va/va_version.h"
+          test -f "$va_version"
           cppcheck --project=build-sa/compile_commands_src.json \
+            --include="$va_version" \
             --enable=warning --inline-suppr --suppress=missingIncludeSystem \
             --error-exitcode=1 -j 2
 
