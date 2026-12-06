@@ -1590,14 +1590,9 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
 
 	modifier = info->drm_modifier;
 
-	/* Interchange is one composed layer only: no DRM format describes one
-	 * compressed component alone, so SEPARATE_LAYERS cannot be honoured
-	 * (va.h: INVALID_SURFACE, "not exportable in the specified way").
-	 * The layout must fit the exported buffer. */
+	/* The Interchange layout must fit the exported buffer. */
 	struct interchange_layout ix = {0};
 	if (info->interchange) {
-		if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS)
-			return VA_STATUS_ERROR_INVALID_SURFACE;
 		if (view->nb_planes != 1 ||
 		    interchange_layout(width, height, info->bit_depth, &ix) < 0 ||
 		    ix.size > view->plane_size[0])
@@ -1657,6 +1652,30 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
 		pitch1 = pitch;
 	}
 #endif
+
+	/*
+	 * SEPARATE_LAYERS (Chrome's VA-API export): one plane per layer, with
+	 * the per-plane formats of the linear P010/NV12 split below. The
+	 * Interchange modifier on each object still describes the packed
+	 * layout of that plane, and the pitches stay the Interchange nominal
+	 * ones (below a linear R16/GR1616 minimum), so only an importer that
+	 * knows the modifier can use these layers.
+	 */
+	if (info->interchange && (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS)) {
+		bool ten = info->bit_depth == 10;
+
+		desc->num_layers = 2;
+		desc->layers[0].drm_format = ten ? DRM_FORMAT_R16 : DRM_FORMAT_R8;
+		desc->layers[1].drm_format = ten ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
+		for (unsigned int i = 0; i < 2; i++) {
+			desc->layers[i].num_planes = 1;
+			desc->layers[i].object_index[0] = 0;
+			desc->layers[i].offset[0] = ix.offset[i];
+			desc->layers[i].pitch[0] = ix.pitch[i];
+		}
+
+		return VA_STATUS_SUCCESS;
+	}
 
 	if (info->interchange) {
 		desc->num_layers = 1;
