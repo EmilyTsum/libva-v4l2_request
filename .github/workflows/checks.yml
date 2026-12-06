@@ -129,7 +129,14 @@ jobs:
   uapi-minimal:
     name: oldest kernel UAPI (5.4 headers, all stateless codecs compiled out)
     runs-on: ubuntu-latest
-    container: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+    # 20.04's GCC 9 AddressSanitizer cannot place its shadow memory when the
+    # runner kernel randomizes mmap with 32 bits (vm.mmap_rnd_bits=32); every
+    # instrumented process then loops on "AddressSanitizer:DEADLYSIGNAL" until
+    # its test times out. The test steps run under setarch -R (no address
+    # randomization), which Docker's default seccomp profile refuses.
+    container:
+      image: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+      options: --security-opt seccomp=unconfined
     steps:
       - name: Install git and build dependencies
         # The pinned 20.04 base image ships without tzdata, and the archive's
@@ -153,7 +160,7 @@ jobs:
       - name: Build with sanitizers and run the offline suite (no codec UAPI available)
         run: |
           meson setup build -Db_sanitize=address,undefined
-          meson test -C build --print-errorlogs
+          setarch "$(uname -m)" -R meson test -C build --print-errorlogs
       - name: Verify the auto-detected codec test set (no stateless codec UAPI)
         run: |
           tests="$(meson test -C build --list | sed 's/^[^: ]*://')"
@@ -178,7 +185,7 @@ jobs:
         # shared-contexts.sh stays on the newer tiers: its 10-bit VP9 test
         # vector needs an FFmpeg whose libvpx-vp9 encoder wrapper accepts
         # yuv420p10le (>= 4.3), and this tier's 4.2 cannot encode it.
-        run: sh tests/frame-check.sh
+        run: setarch "$(uname -m)" -R sh tests/frame-check.sh
 
   configure-reject:
     name: configure-time codec option diagnostics (kernel UAPI 5.15)
