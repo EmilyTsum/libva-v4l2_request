@@ -69,7 +69,12 @@ jobs:
   deps-oldest:
     name: oldest verified dependencies (libva 2.14, kernel UAPI 5.15)
     runs-on: ubuntu-latest
-    container: ubuntu:22.04@sha256:829f6df217bcbae2b371026e81711d1a787c61b2967ad09d015063663ebafbf7
+    # 22.04's GCC 11 ThreadSanitizer can fail its startup probe under the
+    # runner kernel's 32-bit mmap randomization (vm.mmap_rnd_bits=32). Run
+    # meson test under setarch -R just like uapi-minimal below.
+    container:
+      image: ubuntu:22.04@sha256:829f6df217bcbae2b371026e81711d1a787c61b2967ad09d015063663ebafbf7
+      options: --security-opt seccomp=unconfined
     steps:
       - name: Install git and build dependencies
         # Container package installs must never prompt; see the tzdata note
@@ -92,7 +97,7 @@ jobs:
       - name: Build with sanitizers and run the offline suite (codec subset auto-detected from 5.15 UAPI)
         run: |
           meson setup build -Db_sanitize=address,undefined
-          meson test -C build --print-errorlogs
+          setarch "$(uname -m)" -R meson test -C build --print-errorlogs
       - name: Verify the auto-detected codec test set (h264 and mpeg2 and vp8 only)
         run: |
           tests="$(meson test -C build --list | sed 's/^[^: ]*://')"

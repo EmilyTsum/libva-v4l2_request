@@ -70,7 +70,7 @@ def main():
         interrupt_wrapper_check(root)
         base = [sys.executable, str(HERE / 'resource-campaign.py')]
         subprocess.run(base + ['prepare', '--directory', str(root)], check=True, timeout=90)
-        run = base + ['run', '--directory', str(root), '--cycles', '4']
+        run = base + ['run', '--directory', str(root), '--cycles', '4', '--max-mapped-growth-kib', '4096']
         good = root / 'good.jsonl'
         subprocess.run(run + ['--output', str(good)], check=True, timeout=30)
         records = [json.loads(line) for line in good.read_text().splitlines()]
@@ -100,7 +100,7 @@ def main():
         assert not (root / 'unguarded.jsonl').exists()
         output = root / 'interrupt.jsonl'
         with (root / 'interrupt.log').open('w') as log:
-            process = subprocess.Popen(base + ['run', '--directory', str(root), '--cycles', '1000000', '--output', str(output)], stdout=log, stderr=log)
+            process = subprocess.Popen(base + ['run', '--directory', str(root), '--cycles', '1000000', '--max-mapped-growth-kib', '4096', '--output', str(output)], stdout=log, stderr=log)
             child = None
             try:
                 deadline = time.monotonic() + 20
