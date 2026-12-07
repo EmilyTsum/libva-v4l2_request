@@ -69,7 +69,12 @@ jobs:
   deps-oldest:
     name: oldest verified dependencies (libva 2.14, kernel UAPI 5.15)
     runs-on: ubuntu-latest
-    container: ubuntu:22.04@sha256:829f6df217bcbae2b371026e81711d1a787c61b2967ad09d015063663ebafbf7
+    # 22.04's GCC 11 ThreadSanitizer can fail its startup probe under the
+    # runner kernel's 32-bit mmap randomization (vm.mmap_rnd_bits=32). Run
+    # meson test under setarch -R just like uapi-minimal below.
+    container:
+      image: ubuntu:22.04@sha256:829f6df217bcbae2b371026e81711d1a787c61b2967ad09d015063663ebafbf7
+      options: --security-opt seccomp=unconfined
     steps:
       - name: Install git and build dependencies
         # Container package installs must never prompt; see the tzdata note
@@ -92,10 +97,10 @@ jobs:
       - name: Build with sanitizers and run the offline suite (codec subset auto-detected from 5.15 UAPI)
         run: |
           meson setup build -Db_sanitize=address,undefined
-          meson test -C build --print-errorlogs
+          setarch "$(uname -m)" -R meson test -C build --print-errorlogs
       - name: Verify the auto-detected codec test set (h264 and mpeg2 and vp8 only)
         run: |
-          tests="$(meson test -C build --list)"
+          tests="$(meson test -C build --list | sed 's/^[^: ]*://')"
           echo "$tests"
           printf '%s\n' "$tests" | grep -q '^h264-profile$' || {
             echo 'ERROR: h264 tests missing despite 5.11 UAPI headers' >&2
@@ -129,7 +134,14 @@ jobs:
   uapi-minimal:
     name: oldest kernel UAPI (5.4 headers, all stateless codecs compiled out)
     runs-on: ubuntu-latest
-    container: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+    # 20.04's GCC 9 AddressSanitizer cannot place its shadow memory when the
+    # runner kernel randomizes mmap with 32 bits (vm.mmap_rnd_bits=32); every
+    # instrumented process then loops on "AddressSanitizer:DEADLYSIGNAL" until
+    # its test times out. The test steps run under setarch -R (no address
+    # randomization), which Docker's default seccomp profile refuses.
+    container:
+      image: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+      options: --security-opt seccomp=unconfined
     steps:
       - name: Install git and build dependencies
         # The pinned 20.04 base image ships without tzdata, and the archive's
@@ -153,10 +165,10 @@ jobs:
       - name: Build with sanitizers and run the offline suite (no codec UAPI available)
         run: |
           meson setup build -Db_sanitize=address,undefined
-          meson test -C build --print-errorlogs
+          setarch "$(uname -m)" -R meson test -C build --print-errorlogs
       - name: Verify the auto-detected codec test set (no stateless codec UAPI)
         run: |
-          tests="$(meson test -C build --list)"
+          tests="$(meson test -C build --list | sed 's/^[^: ]*://')"
           echo "$tests"
           for absent in hevc-parser vp9-malformed h264-incomplete h264-parser h264-profile image-bounds \
                         fuzz-h264 fuzz-hevc fuzz-vp9; do
@@ -178,7 +190,7 @@ jobs:
         # shared-contexts.sh stays on the newer tiers: its 10-bit VP9 test
         # vector needs an FFmpeg whose libvpx-vp9 encoder wrapper accepts
         # yuv420p10le (>= 4.3), and this tier's 4.2 cannot encode it.
-        run: sh tests/frame-check.sh
+        run: setarch "$(uname -m)" -R sh tests/frame-check.sh
 
   configure-reject:
     name: configure-time codec option diagnostics (kernel UAPI 5.15)
@@ -219,12 +231,15 @@ jobs:
           meson ninja-build libva-dev libdrm-dev pkg-config build-essential
       - name: All codecs disabled build, reduced test set and expected codec test absence
         run: |
+          # Newer meson releases print 'project:test' in --list, older ones
+          # the bare name (Ubuntu 22.04's 0.61). Strip the project prefix so the
+          # exact-name checks below work with both.
           meson setup build-off \
             -Dcodec_h264=disabled -Dcodec_hevc=disabled -Dcodec_mpeg2=disabled \
             -Dcodec_vp8=disabled -Dcodec_vp9=disabled -Dcodec_av1=disabled
           meson compile -C build-off
           meson test -C build-off --print-errorlogs
-          tests="$(meson test -C build-off --list)"
+          tests="$(meson test -C build-off --list | sed 's/^[^: ]*://')"
           echo "$tests"
           for absent in hevc-parser vp9-malformed vp9-state vp9-parser vp9-references \
                         h264-incomplete h264-slice-count h264-references h264-parser h264-profile \
@@ -247,7 +262,7 @@ jobs:
           meson setup build-mixed -Dcodec_hevc=enabled -Dcodec_vp9=disabled
           meson compile -C build-mixed
           meson test -C build-mixed --print-errorlogs
-          tests="$(meson test -C build-mixed --list)"
+          tests="$(meson test -C build-mixed --list | sed 's/^[^: ]*://')"
           echo "$tests"
           printf '%s\n' "$tests" | grep -q '^hevc-parser$' || {
             echo 'ERROR: hevc-parser missing with -Dcodec_hevc=enabled' >&2
@@ -313,7 +328,14 @@ jobs:
           json.dump(keep, open('build-sa/compile_commands_src.json', 'w'))
           print('cppcheck scope: %d driver translation units' % len(keep))
           PY
+          # System headers are not parsed (missingIncludeSystem), so cppcheck
+          # cannot evaluate the driver's #if VA_CHECK_VERSION(...) guards and
+          # stops with syntaxError. Pre-include libva's own version header so
+          # the guards evaluate against the installed libva, as the compiler does.
+          va_version="$(pkg-config --variable=includedir libva)/va/va_version.h"
+          test -f "$va_version"
           cppcheck --project=build-sa/compile_commands_src.json \
+            --include="$va_version" \
             --enable=warning --inline-suppr --suppress=missingIncludeSystem \
             --error-exitcode=1 -j 2
 
