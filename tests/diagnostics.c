@@ -80,6 +80,8 @@ static void setup(void)
     assert(!v4l2r_handles_init(&drv.images, V4L2R_ID_OFFSET_IMAGE));
     assert(!v4l2r_handles_init(&drv.buffers, V4L2R_ID_OFFSET_BUFFER));
     assert(!v4l2r_handles_init(&drv.contexts, V4L2R_ID_OFFSET_CONTEXT));
+    drv.converter_probed = true;
+    drv.encoders_probed = true;
     va.pDriverData = &drv;
     assert(v4l2r_CreateSurfaces2(&va, VA_RT_FORMAT_YUV420, 3, 3,
                                  &sid, 1, NULL, 0) == VA_STATUS_SUCCESS);
