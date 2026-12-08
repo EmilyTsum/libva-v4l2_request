@@ -64,8 +64,12 @@ def process_tests(root):
     # Cancel this runner while it owns a real child and grandchild. Check both die.
     for escaped in (False,True):
         label='escaped' if escaped else 'cancel';pidfile=root/(label+'.pid');parentfile=root/(label+'-parent.pid')
-        child="import os,time;from pathlib import Path;Path(%r).write_text(str(os.getpid()));time.sleep(30)"%str(pidfile)
-        parent=("import os,subprocess,sys,time;from pathlib import Path;Path(%r).write_text(str(os.getpid()));"
+        # Publish each PID atomically (write a temporary file, then rename):
+        # wait_file() parses the file as soon as it exists, and a plain
+        # write_text() can be seen while it is still empty.
+        publish="p=Path(%r);t=p.with_suffix('.tmp');t.write_text(str(os.getpid()));t.replace(p)"
+        child=("import os,time;from pathlib import Path;"+publish+";time.sleep(30)")%str(pidfile)
+        parent=("import os,subprocess,sys,time;from pathlib import Path;"+publish+";"
                 "subprocess.Popen([sys.executable,'-c',%r],start_new_session=%r);time.sleep(.3);%s") % (
                     str(parentfile),child,escaped,'raise SystemExit(7)' if escaped else 'time.sleep(30)')
         launch=("import importlib.util,sys;s=importlib.util.spec_from_file_location('r',%r);m=importlib.util.module_from_spec(s);"

@@ -135,6 +135,11 @@ static unsigned int fd_slot(int fd)
 int __wrap_open(const char *path, int flags, ...)
 {
     (void)flags;
+    if (!strncmp(path, "/sys/class/video4linux/", 23) ||
+        !strncmp(path, "/dev/video", 10)) {
+        errno = ENOENT;
+        return -1;
+    }
     if (fault("open")) return -1;
     if (!strcmp(path, "model-video")) return new_fd(VIDEO);
     if (!strcmp(path, "model-media")) return new_fd(MEDIA);

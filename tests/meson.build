@@ -315,6 +315,27 @@ early_export_backing = executable('early-export-backing', 'early-export-backing.
 test('early-export-backing', early_export_backing, timeout: 10,
   env: linear_export_env)
 
+# The offline AVE encoder model needs the encoder UAPI and libva 2.13 (see
+# have_ave_offline_suite in meson.build).
+if have_ave_offline_suite
+  ave_encode = executable('ave-encode', 'ave-encode.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk',
+                '-Wl,--wrap=open', '-Wl,--wrap=open64', '-Wl,--wrap=__open_2', '-Wl,--wrap=__open64_2',
+                '-Wl,--wrap=close', '-Wl,--wrap=dup', '-Wl,--wrap=fcntl', '-Wl,--wrap=fcntl64',
+                '-Wl,--wrap=lseek', '-Wl,--wrap=lseek64',
+                '-Wl,--wrap=mmap', '-Wl,--wrap=mmap64', '-Wl,--wrap=munmap',
+                '-Wl,--wrap=access', '-Wl,--wrap=clock_gettime'])
+  foreach case : ['discovery', 'h264-vbr', 'hevc-main-cqp', 'hevc-main10-p010',
+                  'dmabuf-import', 'multi-ave-failover', 'error-paths',
+                  '1080p-crop', 'limits', 'modifiers-prime', 'rc-qp',
+                  'concurrency-uaf']
+    test('ave-encode-' + case, ave_encode, args: [case], timeout: 15)
+  endforeach
+endif
+
 python3 = find_program('python3')
 # Multi-process schedules: N worker processes of the stress harness
 # behind a start barrier, aggregated and deadline-checked by the

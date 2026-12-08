@@ -18,7 +18,11 @@ with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     for escaped in (False, True):
         pidfile = root / ('escaped.pid' if escaped else 'worker.pid')
-        child = "import os,time;from pathlib import Path;Path(%r).write_text(str(os.getpid()));time.sleep(30)" % str(pidfile)
+        child = (
+            "import os,time;from pathlib import Path;"
+            "pidfile=Path(%r);pending=pidfile.with_suffix('.tmp');"
+            "pending.write_text(str(os.getpid()));pending.replace(pidfile);time.sleep(30)"
+        ) % str(pidfile)
         worker = ("import subprocess,sys;subprocess.Popen([sys.executable,'-c',%r],start_new_session=True)" % child) if escaped else child
         launch = "import importlib.util,sys;s=importlib.util.spec_from_file_location('r',%r);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);sys.exit(m.run_processes([sys.executable,'-c',%r],1,4,1,1,10))" % (str(RUNNER), worker)
         proc = subprocess.Popen([sys.executable, '-c', launch], stdout=subprocess.DEVNULL)

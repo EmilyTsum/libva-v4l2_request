@@ -6,6 +6,7 @@ driver_sources = files(
   'context.c',
   'convert.c',
   'decode.c',
+  'encode.c',
   'surface.c',
   'buffer.c',
   'image.c',

@@ -185,6 +185,8 @@ VAStatus v4l2r_config_dimensions(struct v4l2r_driver *drv,
 				struct v4l2r_dimensions *bounds)
 {
 	*bounds = (struct v4l2r_dimensions){1, 1, 65536, 65536};
+	if (config->entrypoint == VAEntrypointEncSlice)
+		return v4l2r_enc_config_dimensions(drv, config, bounds);
 	if (!config->codec) /* Video processing has no coded-format contract. */
 		return VA_STATUS_SUCCESS;
 	*bounds = (struct v4l2r_dimensions){0};
@@ -1251,7 +1253,8 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	}
 	if (!context_id || num_render_targets < 0 ||
 	    (num_render_targets && !render_targets) ||
-	    (config->codec && (picture_width <= 0 || picture_height <= 0))) {
+	    ((config->codec || config->entrypoint == VAEntrypointEncSlice) &&
+	     (picture_width <= 0 || picture_height <= 0))) {
 		v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_DEBUG, V4L2R_DIAG_CLIENT,
 			   "create-context", 0,
 			   "invalid context parameters (%dx%d, %d render targets)",
@@ -1301,6 +1304,17 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	for (unsigned int i = 0; i < V4L2R_MAX_CAPTURE_BUFFERS; i++)
 		for (unsigned int p = 0; p < VIDEO_MAX_PLANES; p++)
 			ctx->captures[i].dmabuf_fd[p] = -1;
+
+	/* Stateful encode contexts drive a V4L2 M2M encoder instead of a
+	 * stateless decoder. */
+	if (config->entrypoint == VAEntrypointEncSlice) {
+		status = v4l2r_enc_create(ctx, config);
+		if (status != VA_STATUS_SUCCESS)
+			goto fail;
+
+		*context_id = id;
+		return VA_STATUS_SUCCESS;
+	}
 
 	/* Video processing contexts drive the format converter instead of a
 	 * decoder: no codec, no decoder device, no queues. */
@@ -1532,11 +1546,18 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 	ctx = V4L2R_CONTEXT_GET(drv, context_id);
 	if (!ctx)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (ctx->enc) {
+		if (ctx->enc->destroying)
+			return VA_STATUS_ERROR_INVALID_CONTEXT;
+		ctx->enc->destroying = true;
+		while (ctx->enc->io_active)
+			v4l2r_api_cond_wait(drv, &ctx->enc->io_cond);
+	}
 
 	/* A missing EndPicture cannot leave a successful frame behind or
 	 * submit an incomplete held-back picture during teardown. */
 	abandoned = ctx->in_picture ? ctx->pic.target : NULL;
-	if (abandoned) {
+	if (abandoned && !ctx->enc) {
 		abandoned->decode_status = ctx->picture_status != VA_STATUS_SUCCESS ?
 			ctx->picture_status : VA_STATUS_ERROR_OPERATION_FAILED;
 		abandoned->status = VASurfaceReady;
@@ -1579,6 +1600,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 
 	v4l2r_convert_destroy(ctx);
 	v4l2r_vpp_destroy(ctx);
+	v4l2r_enc_destroy(ctx);
 
 	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
 		output_buffer_cleanup(ctx, &ctx->output[i]);
@@ -1642,6 +1664,10 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 			   context_id);
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
 	}
+	if (ctx->enc && ctx->enc->destroying)
+		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (ctx->enc && ctx->enc->io_active)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
 	if (ctx->in_picture) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_CLIENT,
 			   "begin-picture", 0,
@@ -1656,16 +1682,48 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 			   render_target);
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 	}
-	if (surface->ctx && surface->ctx != ctx) {
+	if (!ctx->enc && surface->ctx && surface->ctx != ctx) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_DEBUG, V4L2R_DIAG_CLIENT,
 			   "begin-picture", 0,
 			   "render target 0x%08x belongs to another context",
 			   render_target);
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 	}
+	if (!ctx->enc) {
+		bool enc_busy = false;
+		unsigned int iter = 0;
+		struct v4l2r_context *other;
+
+		pthread_mutex_lock(&drv->mutex);
+		while ((other = v4l2r_handles_next(&drv->contexts, &iter, NULL))) {
+			if (other->in_picture && other->enc &&
+			    other->enc->src_surface == surface) {
+				enc_busy = true;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&drv->mutex);
+		if (enc_busy) {
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_DEBUG,
+				   V4L2R_DIAG_CLIENT, "begin-picture", 0,
+				   "render target 0x%08x is an active encode source",
+				   render_target);
+			return VA_STATUS_ERROR_SURFACE_BUSY;
+		}
+	}
+	if (ctx->enc && surface->ctx && surface->ctx->in_picture &&
+	    surface->ctx->pic.target == surface) {
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_DEBUG, V4L2R_DIAG_CLIENT,
+			   "begin-picture", 0,
+			   "encode source 0x%08x is currently rendering",
+			   render_target);
+		return VA_STATUS_ERROR_SURFACE_BUSY;
+	}
 
 	ctx->picture_status = VA_STATUS_SUCCESS;
-	if (ctx->vpp) {
+	if (ctx->enc) {
+		status = v4l2r_enc_begin_picture(ctx, surface);
+	} else if (ctx->vpp) {
 		status = v4l2r_vpp_begin_picture(ctx, surface);
 	} else {
 		status = v4l2r_picture_begin(ctx, surface);
@@ -1680,7 +1738,8 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 		ctx->pic = (struct v4l2r_picture){0};
 		return status;
 	}
-	surface->ctx = ctx;
+	if (!ctx->enc)
+		surface->ctx = ctx;
 
 	return VA_STATUS_SUCCESS;
 }
@@ -1695,6 +1754,10 @@ VAStatus v4l2r_RenderPicture(VADriverContextP va_ctx, VAContextID context_id,
 	ctx = V4L2R_CONTEXT_GET(drv, context_id);
 	if (!ctx)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (ctx->enc && ctx->enc->destroying)
+		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (ctx->enc && ctx->enc->io_active)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
 	if (!ctx->in_picture) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_CLIENT,
 			   "render-picture", 0, "RenderPicture without BeginPicture");
@@ -1719,7 +1782,8 @@ VAStatus v4l2r_RenderPicture(VADriverContextP va_ctx, VAContextID context_id,
 			return ctx->picture_status;
 		}
 
-		status = ctx->vpp ? v4l2r_vpp_render_buffer(ctx, buffer) :
+		status = ctx->enc ? v4l2r_enc_render_buffer(ctx, buffer) :
+			 ctx->vpp ? v4l2r_vpp_render_buffer(ctx, buffer) :
 			 ctx->codec->render_buffer(ctx, buffer);
 		if (status != VA_STATUS_SUCCESS) {
 			ctx->picture_status = status;
@@ -1739,6 +1803,10 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 	ctx = V4L2R_CONTEXT_GET(drv, context_id);
 	if (!ctx)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (ctx->enc && ctx->enc->destroying)
+		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (ctx->enc && ctx->enc->io_active)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
 	if (!ctx->in_picture) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_CLIENT,
 			   "end-picture", 0, "EndPicture without BeginPicture");
@@ -1747,9 +1815,10 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 
 	status = ctx->picture_status;
 	if (status == VA_STATUS_SUCCESS)
-		status = ctx->vpp ? v4l2r_vpp_end_picture(ctx) :
+		status = ctx->enc ? v4l2r_enc_end_picture(ctx) :
+			 ctx->vpp ? v4l2r_vpp_end_picture(ctx) :
 			 ctx->codec->end_picture(ctx);
-	if (status != VA_STATUS_SUCCESS && ctx->pic.target) {
+	if (status != VA_STATUS_SUCCESS && ctx->pic.target && !ctx->enc) {
 		ctx->pic.target->decode_status = status;
 		/* Render may reject the next slice without calling the queue
 		 * engine. Earlier slices can still own a held CAPTURE buffer. */
@@ -1758,6 +1827,11 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 		if (index >= 0 && (ctx->queued_capture & (UINT64_C(1) << index)))
 			v4l2r_context_fail(ctx);
 		pthread_mutex_unlock(&ctx->mutex);
+	}
+
+	if (ctx->enc) {
+		ctx->enc->src_surface = NULL;
+		ctx->enc->coded_buf_id = VA_INVALID_ID;
 	}
 
 	ctx->in_picture = false;

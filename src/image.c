@@ -167,11 +167,18 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	if (!view.info->linear || !view.info->va_fourcc)
+	if (!view.info->linear || !view.info->va_fourcc ||
+	    !v4l2r_modifier_is_linear(view.drm_modifier))
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
-	/* Zero-copy is only possible when luma and chroma share one plane. */
+	/* Zero-copy is only possible when luma and chroma share one plane
+	 * starting at offset 0 with matching pitch. */
 	if (view.nb_planes != 1)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	if (view.has_layout &&
+	    (view.plane_obj[0] != 0 || view.plane_obj[1] != 0 ||
+	     view.plane_offset[0] != 0 ||
+	     view.plane_pitch[0] != view.plane_pitch[1]))
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	pthread_mutex_lock(&drv->mutex);
@@ -206,12 +213,19 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	 * for all surfaces of a pool when the image size does not match the
 	 * pool, and falls back to the much slower Get/PutImage path.
 	 */
-	status = image_setup_layout(image, view.info->va_fourcc,
-				    surface->width < view.width ?
-					surface->width : view.width,
-				    surface->height < view.height ?
-					surface->height : view.height,
-				    view.pitch, view.pitch * view.height);
+	uint64_t chroma_offset = view.has_layout ? view.plane_offset[1] :
+				 (uint64_t)view.pitch * view.height;
+	if (chroma_offset > UINT32_MAX) {
+		status = VA_STATUS_ERROR_OPERATION_FAILED;
+	} else {
+		status = image_setup_layout(image, view.info->va_fourcc,
+					    surface->width < view.width ?
+						surface->width : view.width,
+					    surface->height < view.height ?
+						surface->height : view.height,
+					    view.has_layout ? view.plane_pitch[0] : view.pitch,
+					    (unsigned int)chroma_offset);
+	}
 	if (status == VA_STATUS_SUCCESS && image->data_size > view.plane_size[0])
 		status = VA_STATUS_ERROR_OPERATION_FAILED;
 	if (status != VA_STATUS_SUCCESS) {
@@ -294,20 +308,32 @@ static VAStatus image_copy(const struct v4l2r_frame_view *view,
 	size_t rows[2] = {height, (height + 1u) / 2};
 	size_t row_bytes[2] = {(size_t)width * bytes,
 		((size_t)width + 1) / 2 * 2 * bytes};
-	size_t offsets[2] = {0, view->nb_planes == 1 ?
-		(size_t)view->pitch * view->height : 0};
+	size_t offsets[2] = {
+		view->has_layout ? view->plane_offset[0] : 0,
+		view->has_layout ? view->plane_offset[1] :
+			(view->nb_planes == 1 ? (size_t)view->pitch * view->height : 0)
+	};
+	size_t pitches[2] = {
+		view->has_layout ? view->plane_pitch[0] : view->pitch,
+		view->has_layout ? view->plane_pitch[1] : view->pitch
+	};
+	unsigned int objs[2] = {
+		view->has_layout ? view->plane_obj[0] : 0,
+		view->has_layout ? view->plane_obj[1] : (view->nb_planes == 2 ? 1u : 0u)
+	};
 
 	if (!width || !height || view->nb_planes < 1 || view->nb_planes > 2 ||
 	    !buffer->data || image->num_planes != 2)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	for (unsigned int p = 0; p < 2; p++) {
-		unsigned int plane = p && view->nb_planes == 2 ? 1 : 0;
+		unsigned int plane = objs[p];
 		uint64_t view_end = offsets[p] + (uint64_t)(rows[p] - 1) *
-			view->pitch + row_bytes[p];
+			pitches[p] + row_bytes[p];
 		uint64_t image_end = image->offsets[p] + (uint64_t)(rows[p] - 1) *
 			image->pitches[p] + row_bytes[p];
-		if (!view->map[plane] || row_bytes[p] > view->pitch ||
+		if (plane >= view->nb_planes || !view->map[plane] ||
+		    row_bytes[p] > pitches[p] ||
 		    row_bytes[p] > image->pitches[p] ||
 		    view_end > view->plane_size[plane] ||
 		    image_end > image->data_size || image_end > v4l2r_buffer_bytes(buffer))
@@ -315,17 +341,17 @@ static VAStatus image_copy(const struct v4l2r_frame_view *view,
 	}
 
 	for (unsigned int p = 0; p < 2; p++) {
-		unsigned int plane = p && view->nb_planes == 2 ? 1 : 0;
+		unsigned int plane = objs[p];
 		uint8_t *frame = (uint8_t *)view->map[plane] + offsets[p];
 		uint8_t *data = (uint8_t *)buffer->data + image->offsets[p];
-		if (row_bytes[p] == view->pitch && row_bytes[p] == image->pitches[p]) {
+		if (row_bytes[p] == pitches[p] && row_bytes[p] == image->pitches[p]) {
 			memmove(upload ? frame : data, upload ? data : frame,
 				row_bytes[p] * rows[p]);
 			continue;
 		}
 		for (size_t y = 0; y < rows[p]; y++) {
 			memmove(upload ? frame : data, upload ? data : frame, row_bytes[p]);
-			frame += view->pitch;
+			frame += pitches[p];
 			data += image->pitches[p];
 		}
 	}
@@ -367,7 +393,8 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	if (!view.info->linear || !view.info->va_fourcc)
+	if (!view.info->linear || !view.info->va_fourcc ||
+	    !v4l2r_modifier_is_linear(view.drm_modifier))
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	if (image->format.fourcc != view.info->va_fourcc)
@@ -428,7 +455,8 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	if (!view.info->linear || !view.info->va_fourcc)
+	if (!view.info->linear || !view.info->va_fourcc ||
+	    !v4l2r_modifier_is_linear(view.drm_modifier))
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	if (image->format.fourcc != view.info->va_fourcc)

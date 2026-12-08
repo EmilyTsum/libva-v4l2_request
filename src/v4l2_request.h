@@ -58,7 +58,9 @@ static inline uint64_t v4l2r_now_ns(void)
 #define V4L2R_STR_VENDOR		"v4l2-request (omarchy-m1-video " V4L2R_VERSION ")"
 
 #define V4L2R_MAX_DECODERS		8
+#define V4L2R_MAX_ENCODERS		8
 #define V4L2R_MAX_PIXELFORMATS		16
+#define V4L2R_ENC_MAX_BUFS		16
 
 /* Read-only AVD control: the driver orders reuse of an AV1 reference
  * buffer after every earlier frame that reads it. */
@@ -270,29 +272,35 @@ int v4l2r_array_reserve(void **array, unsigned int *alloc_elements,
 struct v4l2r_config {
 	VAProfile profile;
 	VAEntrypoint entrypoint;
-	/* NULL for video processing configs (VAProfileNone/VideoProc). */
+	/* NULL for video processing and stateful encode configs. */
 	const struct v4l2r_codec *codec;
 	unsigned int rt_format;
+	uint32_t rc_mode;		/* VA_RC_* for VAEntrypointEncSlice */
 	VAConfigAttrib attributes[V4L2R_MAX_CONFIG_ATTRIBUTES];
 	int nb_attributes;
 };
 
 /*
  * Standalone dma-buf backing for surfaces that have not (yet) been bound
- * to a decode context. Allocated from a decoder CAPTURE queue on a
- * throwaway fd; the exported dma-bufs keep the memory alive after the fd
- * is closed. Needed for clients (e.g. mpv) that export and map bare test
- * surfaces while probing formats.
+ * to a decode context, or for externally imported DMA-BUF surfaces
+ * (DRM_PRIME / DRM_PRIME_2). Allocated from a decoder CAPTURE queue (or an
+ * encoder OUTPUT queue when no decoder exists) on a throwaway fd; the
+ * exported dma-bufs keep the memory alive after the fd is closed.
  */
 struct v4l2r_surface_backing {
 	uint32_t pixelformat;
 	uint32_t width;
 	uint32_t height;
 	uint32_t pitch;
+	uint32_t plane_pitch[VIDEO_MAX_PLANES];
+	uint32_t plane_offset[VIDEO_MAX_PLANES];
+	unsigned int plane_obj[VIDEO_MAX_PLANES];
+	uint64_t drm_modifier;
 	unsigned int nb_planes;
 	uint32_t plane_size[VIDEO_MAX_PLANES];
 	int dmabuf_fd[VIDEO_MAX_PLANES];
 	void *map[VIDEO_MAX_PLANES];
+	bool imported;
 };
 
 struct v4l2r_surface {
@@ -302,6 +310,7 @@ struct v4l2r_surface {
 	unsigned int height;
 	unsigned int rt_format;
 	uint32_t fourcc;		/* requested pixel format, 0 = default */
+	unsigned int usage_hint;	/* VA_SURFACE_ATTRIB_USAGE_HINT_* */
 	int capture_index;		/* CAPTURE buffer index, -1 if unbound */
 	VASurfaceStatus status;
 	/* Completion and decode success are separate: a failed frame is ready
@@ -327,6 +336,11 @@ struct v4l2r_frame_view {
 	uint32_t width;
 	uint32_t height;
 	uint32_t pitch;
+	uint32_t plane_pitch[VIDEO_MAX_PLANES];
+	uint32_t plane_offset[VIDEO_MAX_PLANES];
+	unsigned int plane_obj[VIDEO_MAX_PLANES];
+	uint64_t drm_modifier;
+	bool has_layout;
 	unsigned int nb_planes;
 	uint32_t plane_size[VIDEO_MAX_PLANES];
 	int dmabuf_fd[VIDEO_MAX_PLANES];	/* borrowed, do not close */
@@ -392,6 +406,9 @@ struct v4l2r_buffer {
 	unsigned int element_size;
 	unsigned int nb_elements;
 	void *data;
+	/* Encoded bitstream descriptor returned by vaMapBuffer() for
+	 * VAEncCodedBufferType; coded_seg.buf points at ->data. */
+	VACodedBufferSegment coded_seg;
 	/* Derived images own a dma-buf mapping, released with munmap(). */
 	bool derived;
 	/* Image storage has a fixed layout and is released by DestroyImage. */
@@ -489,6 +506,10 @@ struct v4l2r_context {
 	/* Video processing state for VAEntrypointVideoProc contexts; such
 	 * contexts have no codec, decoder device or queues. See convert.c. */
 	struct v4l2r_vpp *vpp;
+
+	/* Stateful V4L2 M2M encode state for VAEntrypointEncSlice contexts.
+	 * See encode.c. */
+	struct v4l2r_enc *enc;
 };
 
 /*
@@ -630,6 +651,94 @@ VAStatus v4l2r_config_dimensions(struct v4l2r_driver *drv,
 				const struct v4l2r_config *config,
 				struct v4l2r_dimensions *bounds);
 
+/*
+ * A stateful V4L2 mem2mem video encoder (e.g. Apple AVE) found during device
+ * enumeration: compressed H.264/HEVC on CAPTURE, raw NV12/P010 on OUTPUT.
+ */
+struct v4l2r_encoder {
+	char video_path[256];
+	char driver[16];
+	char card[32];
+	uint32_t coded_formats[V4L2R_MAX_PIXELFORMATS];
+	unsigned int nb_coded_formats;
+	bool h264;
+	bool hevc;
+	bool hevc_10bit;
+	bool mplane;
+	bool is_ave;
+	uint32_t rc_modes;
+	bool has_prioritize_speed;
+	struct v4l2r_dimensions h264_dims;
+	struct v4l2r_dimensions hevc_dims;
+};
+
+struct v4l2r_enc_buf {
+	void *addr;
+	uint32_t size;
+	uint32_t offset;
+};
+
+struct v4l2r_enc {
+	int fd;
+	unsigned int encoder_index;
+	bool mplane;
+	bool streaming;
+	bool failed;
+	uint32_t coded_fourcc;
+	uint32_t raw_fourcc;
+	uint32_t rc_mode;
+
+	/* Synchronizes concurrent DestroyContext against blocking V4L2 I/O
+	 * executed outside drv->api_mutex (protected by drv->api_mutex). */
+	pthread_cond_t io_cond;
+	bool io_active;
+	bool destroying;
+
+	uint32_t width;
+	uint32_t height;
+	uint32_t seq_width;
+	uint32_t seq_height;
+	bool have_seq_crop;
+	uint32_t bitrate;
+	uint32_t bitrate_peak;
+	uint32_t last_applied_bitrate;
+	bool have_rc_bitrate;
+	uint32_t gop_size;
+	uint32_t fps_num;
+	uint32_t fps_den;
+	uint32_t level_idc;
+	uint32_t min_qp;
+	uint32_t max_qp;
+	int32_t cqp_qp;
+	uint32_t quality_level;
+	bool prioritize_speed;
+
+	struct v4l2_format output_format;
+	struct v4l2_format capture_format;
+	enum v4l2_memory output_memory;
+	struct v4l2r_enc_buf out_bufs[V4L2R_ENC_MAX_BUFS];
+	unsigned int nb_out_bufs;
+	unsigned int next_out_buf;
+	struct v4l2r_enc_buf cap_bufs[V4L2R_ENC_MAX_BUFS];
+	unsigned int nb_cap_bufs;
+	unsigned int next_cap_buf;
+	/* Reusable encoder-allocated DMA-BUF used if a mid-stream surface
+	 * does not match the active DMABUF queue layout. */
+	int dmabuf_bounce_fd;
+	struct v4l2r_enc_buf dmabuf_bounce;
+	uint64_t frame_count;
+
+	/* Per-picture state between BeginPicture and EndPicture. */
+	struct v4l2r_surface *src_surface;
+	VABufferID coded_buf_id;
+	bool have_pic_param;
+	bool force_keyframe;
+	uint8_t last_picture;
+	int32_t pic_init_qp;
+	int32_t slice_qp_delta;
+	bool have_slice_qp_delta;
+};
+
 struct v4l2r_driver {
 	struct v4l2r_handles configs;
 	struct v4l2r_handles contexts;
@@ -644,14 +753,26 @@ struct v4l2r_driver {
 	unsigned int nb_decoders;
 	enum v4l2r_h264_high10_mode h264_high10;
 
+	struct v4l2r_encoder encoders[V4L2R_MAX_ENCODERS];
+	unsigned int nb_encoders;
+	bool encoders_probed;
+
 	/* Converter detection is deferred until something can actually use
 	 * one (see v4l2r_converter_available). */
 	struct v4l2r_converter converter;
 	bool converter_probed;
 	bool has_converter;
+
+	/* Whether a decoder writes P010 itself (see v4l2r_tenbit_via_converter). */
+	bool p010_probed;
+	bool p010_native;
 };
 
 void v4l2r_lock_surface_api(struct VADriverVTable *vtable);
+bool v4l2r_api_unlock_blocking(struct v4l2r_driver *drv);
+void v4l2r_api_relock_blocking(struct v4l2r_driver *drv, bool overlap);
+void v4l2r_api_cond_wait(struct v4l2r_driver *drv, pthread_cond_t *cond);
+bool v4l2r_modifier_is_linear(uint64_t modifier);
 
 static inline struct v4l2r_driver *v4l2r_driver(VADriverContextP va_ctx)
 {
@@ -841,6 +962,7 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index);
  * (10-bit configs, undisplayable CAPTURE formats), so plain 8-bit clients
  * never pay for the scan. */
 bool v4l2r_converter_available(struct v4l2r_driver *drv);
+bool v4l2r_tenbit_via_converter(struct v4l2r_driver *drv);
 
 /* Whether the detected converter can read this pixelformat. */
 bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat);
@@ -895,6 +1017,29 @@ VAStatus v4l2r_vpp_begin_picture(struct v4l2r_context *ctx,
 VAStatus v4l2r_vpp_render_buffer(struct v4l2r_context *ctx,
 				 struct v4l2r_buffer *buf);
 VAStatus v4l2r_vpp_end_picture(struct v4l2r_context *ctx);
+
+/* --- stateful V4L2 M2M encode (encode.c) --- */
+
+void v4l2r_ensure_encoders(struct v4l2r_driver *drv);
+bool v4l2r_profile_may_encode(VAProfile profile);
+bool v4l2r_encoder_supports_profile(struct v4l2r_driver *drv, VAProfile profile);
+uint32_t v4l2r_enc_rc_modes(struct v4l2r_driver *drv, VAProfile profile);
+VAStatus v4l2r_enc_config_dimensions(struct v4l2r_driver *drv,
+				     const struct v4l2r_config *config,
+				     struct v4l2r_dimensions *bounds);
+VAStatus v4l2r_enc_get_config_attributes(struct v4l2r_driver *drv,
+					 VAProfile profile,
+					 VAConfigAttrib *attrib_list,
+					 int num_attribs);
+
+VAStatus v4l2r_enc_create(struct v4l2r_context *ctx,
+			  const struct v4l2r_config *config);
+void v4l2r_enc_destroy(struct v4l2r_context *ctx);
+VAStatus v4l2r_enc_begin_picture(struct v4l2r_context *ctx,
+				 struct v4l2r_surface *src);
+VAStatus v4l2r_enc_render_buffer(struct v4l2r_context *ctx,
+				 struct v4l2r_buffer *buf);
+VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx);
 
 VAStatus v4l2r_QueryVideoProcFilters(VADriverContextP va_ctx,
 				     VAContextID context_id,

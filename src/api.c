@@ -170,3 +170,31 @@ unsigned v4l2r_overlap_locked_active(void)
 {
 	return atomic_load(&overlap_locked_active);
 }
+
+bool v4l2r_api_unlock_blocking(struct v4l2r_driver *drv)
+{
+	bool overlap = overlap_locked_depth > 0;
+
+	if (overlap)
+		v4l2r_overlap_locked_exit();
+	pthread_mutex_unlock(&drv->api_mutex);
+	return overlap;
+}
+
+void v4l2r_api_relock_blocking(struct v4l2r_driver *drv, bool overlap)
+{
+	pthread_mutex_lock(&drv->api_mutex);
+	if (overlap)
+		v4l2r_overlap_locked_enter();
+}
+
+void v4l2r_api_cond_wait(struct v4l2r_driver *drv, pthread_cond_t *cond)
+{
+	bool overlap = overlap_locked_depth > 0;
+
+	if (overlap)
+		v4l2r_overlap_locked_exit();
+	pthread_cond_wait(cond, &drv->api_mutex);
+	if (overlap)
+		v4l2r_overlap_locked_enter();
+}

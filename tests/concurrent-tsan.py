@@ -28,6 +28,12 @@ def probe_status(code, output):
     if 'WARNING: ThreadSanitizer' in output or 'SUMMARY: ThreadSanitizer' in output:
         return 1
     lines = [line for line in output.splitlines() if line.strip()]
+    # GCC emits a second, numeric line for unsupported address-space widths.
+    # Admit that complete startup diagnostic only; extra diagnostics still fail.
+    if (len(lines) == 2 and
+            re.fullmatch(r'FATAL: ThreadSanitizer: unsupported VMA range[^\n]*', lines[0]) and
+            re.fullmatch(r'FATAL: Found \d+ - Supported \d+(?:, \d+)*(?: and \d+)?', lines[1])):
+        return 77
     if lines and all(STARTUP_UNAVAILABLE.fullmatch(line) for line in lines):
         return 77
     return 1
@@ -52,6 +58,13 @@ def probe(compiler, work):
 
 def self_test():
     assert probe_status(66, 'FATAL: ThreadSanitizer: unexpected memory mapping 0x1-0x2\n') == 77
+    vma = ('FATAL: ThreadSanitizer: unsupported VMA range\n'
+           'FATAL: Found 47 - Supported 39, 42 and 48\n')
+    assert probe_status(66, vma) == 77
+    assert probe_status(66, vma.splitlines()[1] + '\n') == 1
+    assert probe_status(66, vma + 'WARNING: ThreadSanitizer: data race\n') == 1
+    assert probe_status(66, vma + 'SUMMARY: ThreadSanitizer: data race\n') == 1
+    assert probe_status(66, vma + 'unknown diagnostic\n') == 1
     assert probe_status(66, 'FATAL: ThreadSanitizer: unknown failure\n') == 1
     assert probe_status(66, 'WARNING: ThreadSanitizer: data race\n') == 1
     assert probe_status(66, 'FATAL: ThreadSanitizer: unexpected memory mapping 0x1-0x2\nSUMMARY: ThreadSanitizer: data race\n') == 1

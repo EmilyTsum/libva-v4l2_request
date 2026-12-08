@@ -37,39 +37,58 @@ VAStatus v4l2r_CreateBuffer(VADriverContextP va_ctx, VAContextID context_id,
 	case VAProbabilityBufferType:
 	case VAImageBufferType:
 	case VAProcPipelineParameterBufferType:
+	case VAEncCodedBufferType:
+	case VAEncSequenceParameterBufferType:
+	case VAEncPictureParameterBufferType:
+	case VAEncSliceParameterBufferType:
+	case VAEncPackedHeaderParameterBufferType:
+	case VAEncPackedHeaderDataBufferType:
+	case VAEncMiscParameterBufferType:
+	case VAQMatrixBufferType:
 		break;
 	default:
 		return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
 	}
 
+	void *buf_data = (type == VAEncCodedBufferType && !data) ?
+			 calloc(num_elements, size) :
+			 malloc((size_t)size * num_elements);
+	if (!buf_data)
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+
+	if (data)
+		memcpy(buf_data, data, (size_t)size * num_elements);
+
 	pthread_mutex_lock(&drv->mutex);
 	/* Image storage is allocated internally, independently of a context. */
 	if (type != VAImageBufferType && !V4L2R_CONTEXT(drv, context_id)) {
 		pthread_mutex_unlock(&drv->mutex);
+		free(buf_data);
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
 	}
 	id = v4l2r_handles_alloc(&drv->buffers, sizeof(*buffer));
 	buffer = V4L2R_BUFFER(drv, id);
-	if (buffer)
-		buffer->context_id = type == VAImageBufferType ? VA_INVALID_ID : context_id;
-	pthread_mutex_unlock(&drv->mutex);
-	if (!buffer)
-		return VA_STATUS_ERROR_ALLOCATION_FAILED;
-
-	buffer->type = type;
-	buffer->element_size = size;
-	buffer->nb_elements = num_elements;
-
-	buffer->data = malloc((size_t)size * num_elements);
-	if (!buffer->data) {
-		pthread_mutex_lock(&drv->mutex);
-		v4l2r_handles_free(&drv->buffers, id);
+	if (!buffer) {
 		pthread_mutex_unlock(&drv->mutex);
+		free(buf_data);
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	}
 
-	if (data)
-		memcpy(buffer->data, data, (size_t)size * num_elements);
+	buffer->context_id = type == VAImageBufferType ? VA_INVALID_ID : context_id;
+	buffer->type = type;
+	buffer->element_size = size;
+	buffer->nb_elements = num_elements;
+	buffer->data = buf_data;
+
+	if (type == VAEncCodedBufferType) {
+		buffer->coded_seg.size = 0;
+		buffer->coded_seg.bit_offset = 0;
+		buffer->coded_seg.status = 0;
+		buffer->coded_seg.reserved = 0;
+		buffer->coded_seg.buf = buffer->data;
+		buffer->coded_seg.next = NULL;
+	}
+	pthread_mutex_unlock(&drv->mutex);
 
 	*buf_id = id;
 	return VA_STATUS_SUCCESS;
@@ -80,28 +99,42 @@ VAStatus v4l2r_BufferSetNumElements(VADriverContextP va_ctx, VABufferID buf_id,
 {
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	struct v4l2r_buffer *buffer;
+	VAStatus status = VA_STATUS_SUCCESS;
 
-	buffer = V4L2R_BUFFER_GET(drv, buf_id);
-	if (!buffer)
-		return VA_STATUS_ERROR_INVALID_BUFFER;
-
-	if (buffer->derived || buffer->image_owned)
-		return VA_STATUS_ERROR_INVALID_BUFFER;
+	pthread_mutex_lock(&drv->mutex);
+	buffer = V4L2R_BUFFER(drv, buf_id);
+	if (!buffer || buffer->derived || buffer->image_owned) {
+		status = VA_STATUS_ERROR_INVALID_BUFFER;
+		goto out;
+	}
 	/* realloc(ptr, 0) may free ptr and return NULL; retaining it would
 	 * leave MapBuffer/DestroyBuffer using an already-freed allocation. */
-	if (!num_elements || (size_t)num_elements > SIZE_MAX / buffer->element_size)
-		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	if (!num_elements || (size_t)num_elements > SIZE_MAX / buffer->element_size) {
+		status = VA_STATUS_ERROR_INVALID_PARAMETER;
+		goto out;
+	}
 
 	if (num_elements != buffer->nb_elements) {
 		void *data = realloc(buffer->data,
 				     (size_t)buffer->element_size * num_elements);
-		if (!data)
-			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		if (!data) {
+			status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+			goto out;
+		}
 		buffer->data = data;
 		buffer->nb_elements = num_elements;
+		if (buffer->type == VAEncCodedBufferType) {
+			size_t cap = v4l2r_buffer_bytes(buffer);
+
+			buffer->coded_seg.buf = buffer->data;
+			if (buffer->coded_seg.size > cap)
+				buffer->coded_seg.size = (uint32_t)cap;
+		}
 	}
 
-	return VA_STATUS_SUCCESS;
+out:
+	pthread_mutex_unlock(&drv->mutex);
+	return status;
 }
 
 VAStatus v4l2r_MapBuffer(VADriverContextP va_ctx, VABufferID buf_id, void **pbuf)
@@ -113,11 +146,20 @@ VAStatus v4l2r_MapBuffer(VADriverContextP va_ctx, VABufferID buf_id, void **pbuf
 	if (!pbuf)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
-	buffer = V4L2R_BUFFER_GET(drv, buf_id);
-	if (!buffer)
+	pthread_mutex_lock(&drv->mutex);
+	buffer = V4L2R_BUFFER(drv, buf_id);
+	if (!buffer) {
+		pthread_mutex_unlock(&drv->mutex);
 		return VA_STATUS_ERROR_INVALID_BUFFER;
+	}
 
-	*pbuf = buffer->data;
+	if (buffer->type == VAEncCodedBufferType) {
+		buffer->coded_seg.buf = buffer->data;
+		*pbuf = &buffer->coded_seg;
+	} else {
+		*pbuf = buffer->data;
+	}
+	pthread_mutex_unlock(&drv->mutex);
 	return VA_STATUS_SUCCESS;
 }
 
@@ -165,9 +207,12 @@ VAStatus v4l2r_BufferInfo(VADriverContextP va_ctx, VABufferID buf_id,
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	struct v4l2r_buffer *buffer;
 
-	buffer = V4L2R_BUFFER_GET(drv, buf_id);
-	if (!buffer)
+	pthread_mutex_lock(&drv->mutex);
+	buffer = V4L2R_BUFFER(drv, buf_id);
+	if (!buffer) {
+		pthread_mutex_unlock(&drv->mutex);
 		return VA_STATUS_ERROR_INVALID_BUFFER;
+	}
 
 	if (type)
 		*type = buffer->type;
@@ -175,6 +220,7 @@ VAStatus v4l2r_BufferInfo(VADriverContextP va_ctx, VABufferID buf_id,
 		*size = buffer->element_size;
 	if (num_elements)
 		*num_elements = buffer->nb_elements;
+	pthread_mutex_unlock(&drv->mutex);
 
 	return VA_STATUS_SUCCESS;
 }

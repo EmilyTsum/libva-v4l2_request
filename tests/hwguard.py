@@ -788,10 +788,28 @@ def run_self_test() -> int:
         [sys.executable, str(sig_script)], env=sig_env,
         stdout=subprocess.PIPE, text=True,
     )
-    time.sleep(0.4)
-    sig_proc.send_signal(signal.SIGINT)
-    out, _ = sig_proc.communicate(timeout=10)
-    check("signal" in out, f"SIGINT did not record signal status: {out!r}")
+    try:
+        # The start record is written after the guard installs its handlers.
+        # A fixed delay can instead interrupt the interpreter during imports.
+        ready_until = time.monotonic() + 10
+        while True:
+            try:
+                records = [json.loads(line) for line in
+                           Path(sig_env["LOG"]).read_text().splitlines()]
+            except (FileNotFoundError, json.JSONDecodeError):
+                records = []
+            if any(record.get("event") == "start" for record in records):
+                break
+            if sig_proc.poll() is not None or time.monotonic() >= ready_until:
+                raise RuntimeError("SIGINT fixture did not reach the guarded start")
+            time.sleep(0.01)
+        sig_proc.send_signal(signal.SIGINT)
+        out, _ = sig_proc.communicate(timeout=10)
+        check("signal" in out, f"SIGINT did not record signal status: {out!r}")
+    finally:
+        if sig_proc.poll() is None:
+            sig_proc.kill()
+            sig_proc.wait(timeout=5)
 
     foreign_log = (work / "foreign.jsonl").read_text()
     check("holders" in foreign_log, "foreign abort did not record holders")

@@ -408,7 +408,11 @@ def _child():
         command = command.strip()
         if command == "allocate":
             descriptors = [os.open("/dev/null", os.O_RDONLY) for _ in range(4)]
-            mapping = mmap.mmap(-1, 2 * mmap.PAGESIZE)
+            # A distinct backing inode prevents valid anonymous-VMA merging
+            # from hiding the fixture allocation in the process map count.
+            with tempfile.TemporaryFile() as backing:
+                backing.truncate(2 * mmap.PAGESIZE)
+                mapping = mmap.mmap(backing.fileno(), 2 * mmap.PAGESIZE)
             print("ALLOCATED", flush=True)
         elif command == "release":
             mapping.close()
@@ -429,19 +433,25 @@ def self_test():
         [sys.executable, __file__, "_child"], stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, text=True)
     assert child.stdout.readline().strip() == "READY"
+    # Prime allocation and release paths before the steady-state baseline.
+    # Lazy interpreter/allocator mappings are not fixture resource leaks.
+    for command, expected in (("allocate", "ALLOCATED"), ("release", "RELEASED")):
+        child.stdin.write(command + "\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == expected
     baseline = snapshot(child.pid)
     child.stdin.write("allocate\n")
     child.stdin.flush()
     assert child.stdout.readline().strip() == "ALLOCATED"
     allocated = snapshot(child.pid)
     assert allocated["fd_count"] >= baseline["fd_count"] + 4
-    assert allocated["map_count"] >= baseline["map_count"] + 1
+    assert allocated["map_count"] >= baseline["map_count"] + 1, (baseline, allocated)
     child.stdin.write("release\n")
     child.stdin.flush()
     assert child.stdout.readline().strip() == "RELEASED"
     released = snapshot(child.pid)
     assert released["fd_count"] == baseline["fd_count"]
-    assert released["map_count"] == baseline["map_count"]
+    assert released["map_count"] == baseline["map_count"], (baseline, released)
     child.stdin.write("exit\n")
     child.stdin.flush()
     assert child.wait() == 0
@@ -452,7 +462,7 @@ def self_test():
         "mapped_bytes": allocated["mapped_bytes"] - baseline["mapped_bytes"],
         "vmrss_kib": max(0, allocated["vmrss_kib"] - baseline["vmrss_kib"]),
     }, acceptance=True)
-    assert bounded["passed"]
+    assert bounded["passed"], bounded
     leaking = [dict(baseline), dict(baseline), dict(baseline)]
     for index, sample in enumerate(leaking):
         sample["fd_count"] += index
