@@ -22,6 +22,19 @@ FINDINGS = ('crash-*', 'leak-*', 'oom-*', 'timeout-*')
 DIAGNOSTIC = re.compile(r'ERROR:|DEADLYSIGNAL|SUMMARY: (?:Address|UndefinedBehavior|Leak)Sanitizer|runtime error:|out-of-memory|fuzz-harness:')
 
 
+def cpu_exhausted(returncode, cpu, soft):
+    """Confirm SIGXCPU reflects real RLIMIT_CPU exhaustion, not a premature signal.
+
+    On Linux, RLIMIT_CPU is checked against kernel thread-group CPU accounting
+    while wait4() reports cputime_adjust()-scaled user+system time, which can
+    trail soft by several scheduler ticks plus a small fraction of the budget
+    on loaded or virtualized hosts (observed ~0.94s for soft=1s).
+    """
+    if returncode != -signal.SIGXCPU or cpu is None:
+        return False
+    return cpu >= soft - max(0.25, soft * 0.05)
+
+
 def run_worker(command, directory, cpu_seconds, wall_seconds, smoke):
     """Keep the leader unreaped until its group is cleaned, then collect wait4 CPU.
 
@@ -72,7 +85,7 @@ def run_worker(command, directory, cpu_seconds, wall_seconds, smoke):
         log_text = (directory / 'worker.log').read_text(errors='replace')[:16 * 1024 * 1024]
         findings = sorted(p.name for pattern in FINDINGS for p in directory.glob(pattern))
         diagnostic = bool(DIAGNOSTIC.search(log_text))
-        exhausted = proc.returncode == -signal.SIGXCPU and cpu is not None and cpu >= soft - .05
+        exhausted = cpu_exhausted(proc.returncode, cpu, soft)
         ok = (not stopped and not wall_exhausted and not output_exhausted and usage is not None
               and not findings and not diagnostic and
               ((smoke and proc.returncode == 0) or (not smoke and exhausted)))
@@ -100,6 +113,14 @@ def provenance(root, build):
 
 
 def self_test():
+    assert cpu_exhausted(-signal.SIGXCPU, 0.94, 1)
+    assert cpu_exhausted(-signal.SIGXCPU, 0.75, 1)
+    assert not cpu_exhausted(-signal.SIGXCPU, 0.74, 1)
+    assert not cpu_exhausted(-signal.SIGXCPU, 0.05, 1)
+    assert not cpu_exhausted(-signal.SIGKILL, 1.0, 1)
+    assert not cpu_exhausted(-signal.SIGXCPU, None, 1)
+    assert cpu_exhausted(-signal.SIGXCPU, 86400 * 0.95, 86400)
+    assert not cpu_exhausted(-signal.SIGXCPU, 86400 * 0.5, 86400)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         cases = [
@@ -108,13 +129,20 @@ def self_test():
             ('ubsan', "print('x.c:1: runtime error: overflow')", True, False),
             ('unknown-exit', 'raise SystemExit(7)', True, False),
             ('early-full-exit', 'pass', False, False),
+            ('premature-sigxcpu', 'import os, signal; os.kill(os.getpid(), signal.SIGXCPU)', False, False),
             ('cpu', 'while True: pass', False, True),
         ]
+        results = {}
         for name, code, smoke, expected in cases:
             target = root / name
             target.mkdir()
-            result = run_worker([sys.executable, '-c', code], target, 1, 5, smoke)
+            result = run_worker([sys.executable, '-c', code], target, 1, 15, smoke)
             assert result['passed'] == expected, (name, result)
+            results[name] = result
+        assert results['premature-sigxcpu']['exit_code'] == -signal.SIGXCPU, results['premature-sigxcpu']
+        assert not results['premature-sigxcpu']['cpu_budget_exhausted'], results['premature-sigxcpu']
+        assert results['cpu']['exit_code'] == -signal.SIGXCPU, results['cpu']
+        assert results['cpu']['cpu_budget_exhausted'], results['cpu']
         target = root / 'wall'
         target.mkdir()
         result = run_worker([sys.executable, '-c', 'import time;time.sleep(30)'], target, 10, .1, False)
