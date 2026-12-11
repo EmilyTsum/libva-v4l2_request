@@ -68,7 +68,8 @@ regression_cases = ['decode-error', 'submission-error', 'export-error', 'reuse-t
                     'image-dimensions', 'odd-image-copy', 'buffer-zero',
                     'context-lifetime', 'context-error', 'context-timeout',
                     'output-grown', 'request-timeout',
-                    'bitstream-overflow', 'derive-bounds', 'invalid-poll']
+                    'bitstream-overflow', 'derive-bounds', 'invalid-poll',
+                    'dmabuf-endpicture-sync', 'mmap-endpicture-sync']
 # image-bounds needs the P010 capture format from Linux 6.0 UAPI headers.
 if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1
   regression_cases += 'image-bounds'

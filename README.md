@@ -146,6 +146,10 @@ As of 2026-09-15:
   This is safe rejection, not support for those streams. See [VP9 testing](tests/README.md#vp9-validation).
 - **Early export needs DMABUF import.** Once a context decodes into client-exported surfaces, a later
   surface whose layout does not match fails instead of falling back to separate buffers.
+  For each new picture written into an already exported buffer, call `vaSyncSurface()`
+  on that surface and check for success before reading it through another API.
+  `vaEndPicture()` can return while decoding is still in progress. A previous sync
+  on the same buffer covers only the previous picture.
 - **Kernel driver bugs** in AVD itself can hang or crash the system; the kernel patches in
   [omarchy-m1-video](https://github.com/iconidentify/omarchy-m1-video) fix several of them.
 
