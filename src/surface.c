@@ -1879,6 +1879,94 @@ VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
 	return VA_STATUS_SUCCESS;
 }
 
+VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
+					    struct v4l2r_surface *surface,
+					    uint32_t pixelformat,
+					    uint32_t width, uint32_t height,
+					    uint32_t min_pitch,
+					    uint32_t min_size)
+{
+	struct v4l2r_surface_backing *backing;
+	struct v4l2_format fmt = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
+	struct v4l2_requestbuffers reqbufs = {
+		.count = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_MMAP,
+	};
+	struct v4l2_exportbuffer expbuf = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.index = 0,
+		.plane = 0,
+		.flags = O_RDWR | O_CLOEXEC,
+	};
+	int fd;
+
+	if (surface->backing) {
+		struct v4l2r_surface_backing *b = surface->backing;
+
+		if (b->pixelformat == pixelformat &&
+		    b->width == width && b->height == height &&
+		    b->nb_planes == 1 &&
+		    (!min_pitch || b->pitch == min_pitch) &&
+		    b->plane_size[0] >= min_size)
+			return VA_STATUS_SUCCESS;
+
+		if (b->imported)
+			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+
+		v4l2r_surface_free_backing(surface);
+	}
+
+	if (!v4l2r_converter_available(drv))
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	fd = open(drv->converter.video_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	fmt.fmt.pix_mp.pixelformat = pixelformat;
+	fmt.fmt.pix_mp.width = width;
+	fmt.fmt.pix_mp.height = height;
+	fmt.fmt.pix_mp.num_planes = 1;
+	if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0 ||
+	    fmt.fmt.pix_mp.pixelformat != pixelformat ||
+	    fmt.fmt.pix_mp.width != width ||
+	    fmt.fmt.pix_mp.height != height ||
+	    fmt.fmt.pix_mp.num_planes != 1 ||
+	    (min_pitch && fmt.fmt.pix_mp.plane_fmt[0].bytesperline != min_pitch) ||
+	    fmt.fmt.pix_mp.plane_fmt[0].sizeimage < min_size) {
+		close(fd);
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+
+	if (ioctl(fd, VIDIOC_REQBUFS, &reqbufs) < 0 || reqbufs.count < 1 ||
+	    ioctl(fd, VIDIOC_EXPBUF, &expbuf) < 0) {
+		close(fd);
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	}
+	close(fd);
+
+	backing = calloc(1, sizeof(*backing));
+	if (!backing) {
+		close(expbuf.fd);
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	}
+	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+		backing->dmabuf_fd[i] = -1;
+
+	backing->pixelformat = pixelformat;
+	backing->width = width;
+	backing->height = height;
+	backing->pitch = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	backing->nb_planes = 1;
+	backing->plane_size[0] = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+	backing->dmabuf_fd[0] = expbuf.fd;
+	backing->imported = false;
+
+	surface->backing = backing;
+	return VA_STATUS_SUCCESS;
+}
+
 /* --- unified surface memory view --- */
 
 int v4l2r_export_capture_dmabufs(struct v4l2r_context *ctx,

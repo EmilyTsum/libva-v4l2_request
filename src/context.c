@@ -1598,6 +1598,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 		}
 	}
 
+	v4l2r_fgs_destroy(ctx);
 	v4l2r_convert_destroy(ctx);
 	v4l2r_vpp_destroy(ctx);
 	v4l2r_enc_destroy(ctx);

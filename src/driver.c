@@ -644,6 +644,7 @@ static bool video_device_is_converter(const char *path,
 	unsigned int capabilities;
 	bool nv12_capture = false;
 	bool src_convertible = false;
+	bool raw_yuv_output = false;
 	int fd;
 
 	fd = open(path, O_RDWR | O_NONBLOCK);
@@ -661,6 +662,8 @@ static bool video_device_is_converter(const char *path,
 		goto fail;
 
 	snprintf(conv->card, sizeof(conv->card), "%s", capability.card);
+	conv->media_path[0] = '\0';
+	conv->has_av1_film_grain = false;
 
 	/* Collect the source formats the converter reads. */
 	conv->nb_pixelformats = 0;
@@ -676,6 +679,8 @@ static bool video_device_is_converter(const char *path,
 		/* Only useful if it reads a format we cannot hand out. */
 		if (info && !info->va_fourcc && !info->interchange)
 			src_convertible = true;
+		if (info && (info->va_fourcc || info->interchange))
+			raw_yuv_output = true;
 
 		fmtdesc.index++;
 	}
@@ -690,8 +695,48 @@ static bool video_device_is_converter(const char *path,
 		fmtdesc.index++;
 	}
 
+#if HAVE_V4L2_CTRL_AV1
+	if (nv12_capture && raw_yuv_output) {
+		struct v4l2_query_ext_ctrl qctrl = {
+			.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+		};
+
+		/*
+		 * The film grain travels in requests, allocated on the media
+		 * device that reports the converter's bus_info.
+		 */
+		if (ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
+		    capability.bus_info[0]) {
+			for (int m = 0; m < 64; m++) {
+				char media_path[32];
+				struct media_device_info minfo = {0};
+				int mfd;
+
+				snprintf(media_path, sizeof(media_path),
+					 "/dev/media%d", m);
+				if (access(media_path, F_OK) < 0)
+					continue;
+				mfd = open(media_path, O_RDWR | O_CLOEXEC);
+				if (mfd < 0)
+					continue;
+				if (ioctl(mfd, MEDIA_IOC_DEVICE_INFO, &minfo) == 0 &&
+				    !strcmp(minfo.bus_info,
+					    (const char *)capability.bus_info)) {
+					snprintf(conv->media_path,
+						 sizeof(conv->media_path),
+						 "%s", media_path);
+					conv->has_av1_film_grain = true;
+					close(mfd);
+					break;
+				}
+				close(mfd);
+			}
+		}
+	}
+#endif
+
 	close(fd);
-	return src_convertible && nv12_capture;
+	return (src_convertible || conv->has_av1_film_grain) && nv12_capture;
 
 fail:
 	close(fd);
@@ -764,6 +809,13 @@ bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat)
 	}
 
 	return false;
+}
+
+bool v4l2r_converter_has_av1_fgs(struct v4l2r_driver *drv)
+{
+	return v4l2r_converter_available(drv) &&
+	       drv->converter.has_av1_film_grain &&
+	       drv->converter.media_path[0] != '\0';
 }
 
 static bool driver_supports_pixelformat(struct v4l2r_driver *drv,

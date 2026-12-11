@@ -30,7 +30,9 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <linux/media.h>
 #include <linux/videodev2.h>
+#include <linux/v4l2-controls.h>
 
 #include "v4l2_request.h"
 
@@ -988,3 +990,412 @@ done:
 
 	return status;
 }
+
+/* --- AV1 Film Grain Synthesis (M2M scaler + Request API) --- */
+
+struct v4l2r_fgs {
+	int video_fd;
+	int media_fd;
+	int request_fd;
+	struct v4l2_format output_format;
+	struct v4l2_format capture_format;
+	bool configured;
+	bool use_requests;
+};
+
+static void fgs_teardown(struct v4l2r_fgs *fgs)
+{
+	if (!fgs)
+		return;
+
+	if (fgs->configured && fgs->video_fd >= 0) {
+		enum v4l2_buf_type type;
+		struct v4l2_requestbuffers reqbufs = {
+			.count = 0,
+			.memory = V4L2_MEMORY_DMABUF,
+		};
+
+		type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_STREAMOFF, &type);
+		type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_STREAMOFF, &type);
+
+		reqbufs.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs);
+		reqbufs.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs);
+	}
+
+	if (fgs->request_fd >= 0)
+		close(fgs->request_fd);
+	if (fgs->media_fd >= 0)
+		close(fgs->media_fd);
+	if (fgs->video_fd >= 0)
+		close(fgs->video_fd);
+
+	fgs->video_fd = -1;
+	fgs->media_fd = -1;
+	fgs->request_fd = -1;
+	fgs->configured = false;
+	fgs->use_requests = false;
+}
+
+void v4l2r_fgs_destroy(struct v4l2r_context *ctx)
+{
+	if (!ctx->fgs)
+		return;
+
+	fgs_teardown(ctx->fgs);
+	free(ctx->fgs);
+	ctx->fgs = NULL;
+}
+
+#if HAVE_V4L2_CTRL_AV1
+static VAStatus fgs_configure(struct v4l2r_context *ctx,
+			      struct v4l2r_fgs *fgs,
+			      const struct v4l2r_frame_view *src,
+			      uint32_t dst_pixfmt,
+			      bool use_requests)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2_requestbuffers reqbufs;
+	enum v4l2_buf_type type;
+
+	if (fgs->configured &&
+	    fgs->use_requests == use_requests &&
+	    fgs->output_format.fmt.pix_mp.pixelformat == src->pixelformat &&
+	    fgs->output_format.fmt.pix_mp.width == src->width &&
+	    fgs->output_format.fmt.pix_mp.height == src->height &&
+	    fgs->capture_format.fmt.pix_mp.pixelformat == dst_pixfmt &&
+	    fgs->capture_format.fmt.pix_mp.width == src->width &&
+	    fgs->capture_format.fmt.pix_mp.height == src->height)
+		return VA_STATUS_SUCCESS;
+
+	fgs_teardown(fgs);
+
+	fgs->video_fd = open(drv->converter.video_path,
+			     O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (fgs->video_fd < 0)
+		goto fail;
+
+	if (use_requests) {
+		fgs->media_fd = open(drv->converter.media_path,
+				     O_RDWR | O_CLOEXEC);
+		if (fgs->media_fd < 0)
+			goto fail;
+
+		if (ioctl(fgs->media_fd, MEDIA_IOC_REQUEST_ALLOC,
+			  &fgs->request_fd) < 0 || fgs->request_fd < 0)
+			goto fail;
+	}
+
+	fgs->output_format = (struct v4l2_format) {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+	};
+	fgs->output_format.fmt.pix_mp.pixelformat = src->pixelformat;
+	fgs->output_format.fmt.pix_mp.width = src->width;
+	fgs->output_format.fmt.pix_mp.height = src->height;
+	fgs->output_format.fmt.pix_mp.num_planes = 1;
+	if (ioctl(fgs->video_fd, VIDIOC_S_FMT, &fgs->output_format) < 0)
+		goto fail;
+
+	if (fgs->output_format.fmt.pix_mp.pixelformat != src->pixelformat ||
+	    fgs->output_format.fmt.pix_mp.width != src->width ||
+	    fgs->output_format.fmt.pix_mp.height != src->height ||
+	    fgs->output_format.fmt.pix_mp.num_planes != 1 ||
+	    src->plane_size[0] < fgs->output_format.fmt.pix_mp.plane_fmt[0].sizeimage)
+		goto fail;
+
+	if (!src->info->interchange &&
+	    fgs->output_format.fmt.pix_mp.plane_fmt[0].bytesperline != src->pitch)
+		goto fail;
+
+	fgs->capture_format = (struct v4l2_format) {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+	};
+	fgs->capture_format.fmt.pix_mp.pixelformat = dst_pixfmt;
+	fgs->capture_format.fmt.pix_mp.width = src->width;
+	fgs->capture_format.fmt.pix_mp.height = src->height;
+	fgs->capture_format.fmt.pix_mp.num_planes = 1;
+	if (ioctl(fgs->video_fd, VIDIOC_S_FMT, &fgs->capture_format) < 0)
+		goto fail;
+
+	if (fgs->capture_format.fmt.pix_mp.pixelformat != dst_pixfmt ||
+	    fgs->capture_format.fmt.pix_mp.width != src->width ||
+	    fgs->capture_format.fmt.pix_mp.height != src->height ||
+	    fgs->capture_format.fmt.pix_mp.num_planes != 1)
+		goto fail;
+
+	reqbufs = (struct v4l2_requestbuffers) {
+		.count = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+	};
+	if (ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs) < 0 ||
+	    reqbufs.count < 1)
+		goto fail;
+
+	reqbufs = (struct v4l2_requestbuffers) {
+		.count = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+	};
+	if (ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs) < 0 ||
+	    reqbufs.count < 1)
+		goto fail;
+
+	type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	if (ioctl(fgs->video_fd, VIDIOC_STREAMON, &type) < 0)
+		goto fail;
+	type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	if (ioctl(fgs->video_fd, VIDIOC_STREAMON, &type) < 0)
+		goto fail;
+
+	fgs->configured = true;
+	fgs->use_requests = use_requests;
+	return VA_STATUS_SUCCESS;
+
+fail:
+	fgs_teardown(fgs);
+	return VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
+static VAStatus fgs_submit_m2m(struct v4l2r_context *ctx,
+			       struct v4l2r_fgs *fgs,
+			       const struct v4l2r_frame_view *src,
+			       struct v4l2r_surface *dst,
+			       const struct v4l2_ctrl_av1_film_grain *fg,
+			       bool use_requests)
+{
+	struct v4l2_plane planes[VIDEO_MAX_PLANES];
+	struct v4l2_buffer buffer;
+	uint64_t deadline = v4l2r_now_ns() +
+			    (uint64_t)V4L2R_CONVERT_TIMEOUT_MS * 1000000;
+	uint32_t dst_bpl = fgs->capture_format.fmt.pix_mp.plane_fmt[0].bytesperline;
+	uint32_t dst_size = fgs->capture_format.fmt.pix_mp.plane_fmt[0].sizeimage;
+	uint32_t dst_pixfmt = fgs->capture_format.fmt.pix_mp.pixelformat;
+	VAStatus status;
+
+	status = v4l2r_surface_alloc_scaler_backing(ctx->drv, dst, dst_pixfmt,
+						    src->width, src->height,
+						    dst_bpl, dst_size);
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
+	if (use_requests && fg) {
+		struct v4l2_ext_control ctrl = {
+			.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+			.ptr = (void *)fg,
+			.size = sizeof(*fg),
+		};
+		struct v4l2_ext_controls ctrls = {
+			.which = V4L2_CTRL_WHICH_REQUEST_VAL,
+			.request_fd = fgs->request_fd,
+			.count = 1,
+			.controls = &ctrl,
+		};
+
+		if (ioctl(fgs->video_fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0) {
+			v4l2r_trace("AV1 FGS: S_EXT_CTRLS failed: %s\n", strerror(errno));
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+	}
+
+	memset(planes, 0, sizeof(planes));
+	planes[0].m.fd = src->dmabuf_fd[0];
+	planes[0].length = src->plane_size[0];
+	planes[0].bytesused =
+		fgs->output_format.fmt.pix_mp.plane_fmt[0].sizeimage;
+	buffer = (struct v4l2_buffer) {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+	if (use_requests) {
+		buffer.flags = V4L2_BUF_FLAG_REQUEST_FD;
+		buffer.request_fd = fgs->request_fd;
+	}
+	if (ioctl(fgs->video_fd, VIDIOC_QBUF, &buffer) < 0) {
+		v4l2r_trace("AV1 FGS: QBUF(OUT req=%d) failed: %s\n", use_requests, strerror(errno));
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+
+	memset(planes, 0, sizeof(planes));
+	planes[0].m.fd = dst->backing->dmabuf_fd[0];
+	planes[0].length = dst->backing->plane_size[0];
+	buffer = (struct v4l2_buffer) {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+	if (ioctl(fgs->video_fd, VIDIOC_QBUF, &buffer) < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	if (use_requests) {
+		if (ioctl(fgs->request_fd, MEDIA_REQUEST_IOC_QUEUE) < 0) {
+			v4l2r_trace("AV1 FGS: MEDIA_REQUEST_IOC_QUEUE failed: %s\n", strerror(errno));
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+	}
+
+	memset(planes, 0, sizeof(planes));
+	buffer = (struct v4l2_buffer) {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+	if (dequeue_until(fgs->video_fd, &buffer, deadline, true) < 0 ||
+	    buffer.index != 0 || (buffer.flags & V4L2_BUF_FLAG_ERROR))
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	memset(planes, 0, sizeof(planes));
+	buffer = (struct v4l2_buffer) {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+	if (dequeue_until(fgs->video_fd, &buffer, deadline, true) < 0 ||
+	    buffer.index != 0 || (buffer.flags & V4L2_BUF_FLAG_ERROR))
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	if (use_requests) {
+		v4l2r_poll_until(fgs->request_fd, POLLPRI, deadline);
+		if (ioctl(fgs->request_fd, MEDIA_REQUEST_IOC_REINIT) < 0) {
+			close(fgs->request_fd);
+			fgs->request_fd = -1;
+			if (ioctl(fgs->media_fd, MEDIA_IOC_REQUEST_ALLOC,
+				  &fgs->request_fd) < 0)
+				return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+	}
+
+	return VA_STATUS_SUCCESS;
+}
+
+static VAStatus fgs_cpu_fallback_copy(struct v4l2r_context *ctx,
+				      struct v4l2r_surface *src,
+				      struct v4l2r_surface *dst)
+{
+	struct v4l2r_frame_view src_view, dst_view;
+	VAStatus status;
+
+	if (src->capture_index >= 0)
+		status = v4l2r_surface_capture_view(src, true, &src_view);
+	else
+		status = v4l2r_surface_view(ctx->drv, src, true, &src_view);
+	if (status != VA_STATUS_SUCCESS || src_view.info->interchange ||
+	    src_view.nb_planes != 1 || !src_view.map[0])
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	status = v4l2r_surface_view(ctx->drv, dst, true, &dst_view);
+	if (status != VA_STATUS_SUCCESS || dst_view.info->interchange ||
+	    dst_view.nb_planes != 1 || !dst_view.map[0])
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	size_t copy_bytes = src_view.plane_size[0] < dst_view.plane_size[0] ?
+			    src_view.plane_size[0] : dst_view.plane_size[0];
+	memcpy(dst_view.map[0], src_view.map[0], copy_bytes);
+	return VA_STATUS_SUCCESS;
+}
+
+VAStatus v4l2r_fgs_run(struct v4l2r_context *ctx,
+		       struct v4l2r_surface *src,
+		       struct v4l2r_surface *dst,
+		       const struct v4l2_ctrl_av1_film_grain *fg,
+		       bool apply_grain)
+{
+	struct v4l2r_frame_view src_view;
+	uint32_t dst_pixfmt;
+	VAStatus status;
+
+	if (!src || !dst)
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+
+	/* Wait for the decoded reference frame before importing its dma-buf. */
+	if (src->ctx == ctx && src->capture_index >= 0) {
+		status = v4l2r_sync_capture(ctx, src->capture_index);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+		if (src->decode_status != VA_STATUS_SUCCESS)
+			return src->decode_status;
+		status = v4l2r_surface_capture_view(src, false, &src_view);
+	} else {
+		status = v4l2r_surface_view(ctx->drv, src, false, &src_view);
+	}
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
+	/* If dst was previously bound to a decoder CAPTURE buffer, detach it
+	 * so v4l2r_surface_view() presents the FGS backing instead. */
+	if (dst->ctx == ctx && dst->capture_index >= 0) {
+		v4l2r_sync_capture(ctx, dst->capture_index);
+		v4l2r_context_release_capture(ctx, dst->capture_index);
+	}
+
+	dst_pixfmt = V4L2_PIX_FMT_NV12;
+#if HAVE_V4L2_PIX_FMT_P010
+	if (src_view.pixelformat == V4L2_PIX_FMT_APPLE_AX03 ||
+	    src_view.pixelformat == V4L2_PIX_FMT_P010)
+		dst_pixfmt = V4L2_PIX_FMT_P010;
+#endif
+
+	if (!ctx->fgs) {
+		ctx->fgs = calloc(1, sizeof(*ctx->fgs));
+		if (ctx->fgs) {
+			ctx->fgs->video_fd = -1;
+			ctx->fgs->media_fd = -1;
+			ctx->fgs->request_fd = -1;
+		}
+	}
+
+	/* Primary path: zero-copy M2M FGS via scaler + media Request API. */
+	if (ctx->fgs && apply_grain && fg &&
+	    src_view.nb_planes == 1 &&
+	    v4l2r_converter_has_av1_fgs(ctx->drv) &&
+	    v4l2r_converter_supports(ctx->drv, src_view.pixelformat)) {
+		status = fgs_configure(ctx, ctx->fgs, &src_view,
+				       dst_pixfmt, true);
+		if (status == VA_STATUS_SUCCESS)
+			status = fgs_submit_m2m(ctx, ctx->fgs, &src_view,
+						dst, fg, true);
+		if (status == VA_STATUS_SUCCESS) {
+			v4l2r_trace("AV1 FGS %.4s -> %.4s %ux%u via %s + %s (seed=%u)\n",
+				    (const char *)&src_view.pixelformat,
+				    (const char *)&dst_pixfmt,
+				    src_view.width, src_view.height,
+				    ctx->drv->converter.video_path,
+				    ctx->drv->converter.media_path,
+				    fg->grain_seed);
+			return VA_STATUS_SUCCESS;
+		}
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_KERNEL,
+			   "av1-fgs", 0,
+			   "hardware AV1 FGS via %s failed, falling back to clean frame copy",
+			   ctx->drv->converter.video_path);
+		fgs_teardown(ctx->fgs);
+	}
+
+	/* Fallback 1: non-FGS M2M clean copy via scaler (handles AX12/AX03). */
+	if (ctx->fgs && src_view.nb_planes == 1 &&
+	    v4l2r_converter_supports(ctx->drv, src_view.pixelformat)) {
+		status = fgs_configure(ctx, ctx->fgs, &src_view,
+				       dst_pixfmt, false);
+		if (status == VA_STATUS_SUCCESS)
+			status = fgs_submit_m2m(ctx, ctx->fgs, &src_view,
+						dst, NULL, false);
+		if (status == VA_STATUS_SUCCESS)
+			return VA_STATUS_SUCCESS;
+		fgs_teardown(ctx->fgs);
+	}
+
+	/* Fallback 2: CPU copy for linear formats when scaler is unavailable. */
+	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_UNSUPPORTED,
+		   "av1-fgs-fallback", 0,
+		   "AV1 FGS scaler unavailable, attempting linear CPU copy");
+	return fgs_cpu_fallback_copy(ctx, src, dst);
+}
+#endif

@@ -239,9 +239,11 @@ struct v4l2r_decoder {
  */
 struct v4l2r_converter {
 	char video_path[256];
+	char media_path[256];
 	char card[32];
 	uint32_t pixelformats[V4L2R_MAX_PIXELFORMATS];
 	unsigned int nb_pixelformats;
+	bool has_av1_film_grain;
 };
 
 /*
@@ -502,6 +504,9 @@ struct v4l2r_context {
 	/* Format conversion chain (NULL when the CAPTURE format is directly
 	 * consumable); see convert.c. */
 	struct v4l2r_convert *conv;
+
+	/* On-demand AV1 Film Grain Synthesis M2M scaler state; see convert.c. */
+	struct v4l2r_fgs *fgs;
 
 	/* Video processing state for VAEntrypointVideoProc contexts; such
 	 * contexts have no codec, decoder device or queues. See convert.c. */
@@ -968,6 +973,7 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index);
  * never pay for the scan. */
 bool v4l2r_converter_available(struct v4l2r_driver *drv);
 bool v4l2r_tenbit_via_converter(struct v4l2r_driver *drv);
+bool v4l2r_converter_has_av1_fgs(struct v4l2r_driver *drv);
 
 /* Whether the detected converter can read this pixelformat. */
 bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat);
@@ -988,6 +994,16 @@ VAStatus v4l2r_convert_drain_index(struct v4l2r_context *ctx, int capture_index)
 
 /* Wait for the surface's pending conversion to finish. Takes ctx->mutex. */
 VAStatus v4l2r_convert_wait(struct v4l2r_surface *surface);
+
+void v4l2r_fgs_destroy(struct v4l2r_context *ctx);
+#if HAVE_V4L2_CTRL_AV1
+struct v4l2_ctrl_av1_film_grain;
+VAStatus v4l2r_fgs_run(struct v4l2r_context *ctx,
+		       struct v4l2r_surface *src,
+		       struct v4l2r_surface *dst,
+		       const struct v4l2_ctrl_av1_film_grain *fg,
+		       bool apply_grain);
+#endif
 
 /* --- video processing (convert.c) --- */
 
@@ -1084,6 +1100,12 @@ int v4l2r_export_capture_dmabufs(struct v4l2r_context *ctx,
  * destination format (NV12 at the converter CAPTURE layout). */
 VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
 				       struct v4l2r_surface *surface);
+VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
+					    struct v4l2r_surface *surface,
+					    uint32_t pixelformat,
+					    uint32_t width, uint32_t height,
+					    uint32_t min_pitch,
+					    uint32_t min_size);
 
 /* --- codec table --- */
 
