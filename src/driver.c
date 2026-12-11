@@ -179,10 +179,10 @@ unsigned int v4l2r_profile_rt_format(VAProfile profile)
 	case VAProfileH264High10:
 #endif
 	case VAProfileHEVCMain10:
-	case VAProfileVP9Profile2:
-		return VA_RT_FORMAT_YUV420_10;
 	case VAProfileAV1Profile0:
 		return VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+	case VAProfileVP9Profile2:
+		return VA_RT_FORMAT_YUV420_10;
 	default:
 		return VA_RT_FORMAT_YUV420;
 	}

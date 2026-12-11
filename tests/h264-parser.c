@@ -32,7 +32,8 @@ static void qp_translation(void)
     h264_fill_sps_pps(&ctx, &pic);
     assert(codec.sps.profile_idc == 110 && !codec.sps.constraint_set_flags);
     assert(v4l2r_profile_bit_depth(ctx.profile) == 10);
-    assert(v4l2r_profile_rt_format(ctx.profile) == VA_RT_FORMAT_YUV420_10);
+    assert(v4l2r_profile_rt_format(ctx.profile) ==
+           (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
 #endif
 
     struct v4l2r_buffer buffer = {.type = VAPictureParameterBufferType,

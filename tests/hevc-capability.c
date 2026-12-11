@@ -106,7 +106,8 @@ static void profiles(void)
     assert(main && main10);
     assert(entrypoints(VAProfileHEVCMain) == 1 && entrypoints(VAProfileHEVCMain10) == 1);
     assert(rt_format_of(VAProfileHEVCMain) == VA_RT_FORMAT_YUV420);
-    assert(rt_format_of(VAProfileHEVCMain10) == VA_RT_FORMAT_YUV420_10);
+    assert(rt_format_of(VAProfileHEVCMain10) ==
+           (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
 
     for (unsigned int i = 0; i < NB_UNADVERTISED; i++) {
         assert(entrypoints(unadvertised[i]) == 0);
@@ -128,14 +129,19 @@ static void profiles(void)
     }
     assert(create_config(VAProfileHEVCMain, VA_RT_FORMAT_YUV420_10, &id) ==
            VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    /* Main10 is a superset of Main and accepts both 8-bit and 10-bit 4:2:0. */
     assert(create_config(VAProfileHEVCMain10, VA_RT_FORMAT_YUV420, &id) ==
-           VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+           VA_STATUS_SUCCESS);
+    assert(V4L2R_CONFIG(&drv, id)->rt_format ==
+           (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
+    assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     assert(create_config(VAProfileHEVCMain, VA_RT_FORMAT_YUV420, &id) == VA_STATUS_SUCCESS);
     assert(V4L2R_CONFIG(&drv, id)->rt_format == VA_RT_FORMAT_YUV420);
     assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     assert(create_config(VAProfileHEVCMain10, VA_RT_FORMAT_YUV420_10, &id) ==
            VA_STATUS_SUCCESS);
-    assert(V4L2R_CONFIG(&drv, id)->rt_format == VA_RT_FORMAT_YUV420_10);
+    assert(V4L2R_CONFIG(&drv, id)->rt_format ==
+           (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
     assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     /* No refused config leaked a handle. */
     assert(create_config(VAProfileHEVCMain, 0, &id) == VA_STATUS_SUCCESS &&
