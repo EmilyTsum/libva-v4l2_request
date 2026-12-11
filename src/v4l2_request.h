@@ -572,6 +572,11 @@ enum v4l2r_h264_high10_mode {
 
 bool v4l2r_probe_h264_10bit(int fd, uint32_t output_type);
 
+/* Whether the video node is a request decoder: an M2M device whose OUTPUT
+ * queue takes requests and reads a coded format some codec handles. */
+bool v4l2r_video_device_is_request_decoder(const char *path,
+					   struct v4l2r_decoder *decoder);
+
 /* --- in-driver concurrency instrumentation (api.c); issue #36, AC2 ---
  *
  * api_mutex serializes the locked public entrypoints against each other,

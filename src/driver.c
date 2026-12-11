@@ -140,6 +140,21 @@ const struct v4l2r_codec **v4l2r_codec_list(unsigned int *count)
 	return (const struct v4l2r_codec **)codecs;
 }
 
+/* Whether some codec decodes this coded (OUTPUT) pixelformat. */
+static bool codec_takes_pixelformat(uint32_t pixelformat)
+{
+#if HAVE_V4L2R_CODECS
+	for (unsigned int i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+		if (codecs[i]->pixelformat == pixelformat)
+			return true;
+	}
+#else
+	(void)pixelformat;
+#endif
+
+	return false;
+}
+
 const struct v4l2r_codec *v4l2r_codec_for_profile(VAProfile profile)
 {
 	/* Empty when no codec UAPI is available; the guard also keeps GCC from
@@ -460,14 +475,15 @@ bool v4l2r_probe_h264_10bit(int fd, uint32_t output_type)
 	return false;
 }
 
-static bool video_device_is_request_decoder(const char *path,
-					    struct v4l2r_decoder *decoder)
+bool v4l2r_video_device_is_request_decoder(const char *path,
+					   struct v4l2r_decoder *decoder)
 {
 	struct v4l2_capability capability = {0};
 	struct v4l2_create_buffers buffers = {0};
 	struct v4l2_fmtdesc fmtdesc = {0};
 	unsigned int capabilities;
 	uint32_t output_type;
+	bool coded = false;
 	int fd;
 
 	fd = open(path, O_RDWR | O_NONBLOCK);
@@ -513,6 +529,8 @@ static bool video_device_is_request_decoder(const char *path,
 	decoder->hevc_10bit = false;
 	decoder->h264_10bit = false;
 	for (unsigned int i = 0; i < decoder->nb_pixelformats; i++) {
+		if (codec_takes_pixelformat(decoder->pixelformats[i]))
+			coded = true;
 #if HAVE_V4L2_CTRL_HEVC
 		if (decoder->pixelformats[i] == V4L2_PIX_FMT_HEVC_SLICE) {
 			decoder->hevc_10bit =
@@ -526,7 +544,12 @@ static bool video_device_is_request_decoder(const char *path,
 	}
 
 	close(fd);
-	return decoder->nb_pixelformats > 0;
+	/*
+	 * Requests on OUTPUT alone do not make a decoder: a converter can take
+	 * per-frame parameters through requests too (the Apple scaler's AV1
+	 * film grain). A decoder reads a coded format some codec handles.
+	 */
+	return coded;
 
 fail:
 	close(fd);
@@ -570,7 +593,7 @@ static void probe_media_device(struct v4l2r_driver *drv, const char *media_path)
 					video_path, sizeof(video_path)) < 0)
 			continue;
 
-		if (!video_device_is_request_decoder(video_path, decoder))
+		if (!v4l2r_video_device_is_request_decoder(video_path, decoder))
 			continue;
 
 		snprintf(decoder->media_path, sizeof(decoder->media_path),

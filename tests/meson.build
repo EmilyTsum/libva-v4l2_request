@@ -308,6 +308,14 @@ if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1 and (conf.get('HAVE_V4L2_CTRL_H264') 
   test('surface-probe', surface_probe, timeout: 10, env: linear_export_env)
 endif
 
+request_decoder_probe = executable('request-decoder-probe', 'request-decoder-probe.c',
+  driver_sources,
+  c_args: ['-UNDEBUG'],
+  include_directories: [root_inc, include_directories('../src')],
+  dependencies: [libva_dep, libdrm_dep, threads_dep],
+  link_args: ['-Wl,--wrap=ioctl'])
+test('request-decoder-probe', request_decoder_probe, timeout: 10)
+
 early_export_backing = executable('early-export-backing', 'early-export-backing.c', driver_sources,
   c_args: ['-UNDEBUG'],
   include_directories: [root_inc, include_directories('../src')],
