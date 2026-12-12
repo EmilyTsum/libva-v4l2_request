@@ -455,6 +455,7 @@ struct v4l2r_context {
 	unsigned int picture_width;
 	unsigned int picture_height;
 	unsigned int bit_depth;		/* hint from the VA profile */
+	unsigned int rt_format;		/* narrowed config RT format mask */
 
 	struct v4l2_format output_format;
 	struct v4l2_format capture_format;

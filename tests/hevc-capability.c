@@ -129,17 +129,20 @@ static void profiles(void)
     }
     assert(create_config(VAProfileHEVCMain, VA_RT_FORMAT_YUV420_10, &id) ==
            VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
-    /* Main10 is a superset of Main and accepts both 8-bit and 10-bit 4:2:0. */
+    /* Main10 is a superset of Main and accepts both 8-bit and 10-bit 4:2:0,
+     * narrowing the config RT format to what the client requested. */
     assert(create_config(VAProfileHEVCMain10, VA_RT_FORMAT_YUV420, &id) ==
            VA_STATUS_SUCCESS);
-    assert(V4L2R_CONFIG(&drv, id)->rt_format ==
-           (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
+    assert(V4L2R_CONFIG(&drv, id)->rt_format == VA_RT_FORMAT_YUV420);
     assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     assert(create_config(VAProfileHEVCMain, VA_RT_FORMAT_YUV420, &id) == VA_STATUS_SUCCESS);
     assert(V4L2R_CONFIG(&drv, id)->rt_format == VA_RT_FORMAT_YUV420);
     assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     assert(create_config(VAProfileHEVCMain10, VA_RT_FORMAT_YUV420_10, &id) ==
            VA_STATUS_SUCCESS);
+    assert(V4L2R_CONFIG(&drv, id)->rt_format == VA_RT_FORMAT_YUV420_10);
+    assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
+    assert(create_config(VAProfileHEVCMain10, 0, &id) == VA_STATUS_SUCCESS);
     assert(V4L2R_CONFIG(&drv, id)->rt_format ==
            (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
     assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);

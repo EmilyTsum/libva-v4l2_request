@@ -329,6 +329,53 @@ static bool capture_av1_superres(struct v4l2r_context *ctx)
 }
 
 /*
+ * Desired CAPTURE bit depth for format ranking:
+ *  1. an already-exported or imported surface backing fixes the exact layout
+ *     the client holds (e.g. 8-bit NV12 vs 10-bit P010),
+ *  2. an explicit surface pixel format or single-depth RT format / narrowed
+ *     config RT format overrides the profile default (e.g. an 8-bit YUV420
+ *     Main10/High10 config or a 10-bit AV1 surface),
+ *  3. otherwise fall back to the profile default bit depth.
+ */
+static unsigned int capture_target_bit_depth(const struct v4l2r_context *ctx,
+					     const struct v4l2r_surface *surface)
+{
+	if (surface && surface->backing) {
+		const struct v4l2r_format_info *info =
+			v4l2r_format_by_pixelformat(surface->backing->pixelformat);
+
+		if (info && info->bit_depth)
+			return info->bit_depth;
+	}
+
+	if (surface) {
+		unsigned int surf_yuv420 = surface->rt_format &
+			(VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10);
+
+		if (surface->fourcc == VA_FOURCC_P010)
+			return 10;
+		if (surface->fourcc == VA_FOURCC_NV12)
+			return 8;
+		if (surf_yuv420 == VA_RT_FORMAT_YUV420_10)
+			return 10;
+		if (surf_yuv420 == VA_RT_FORMAT_YUV420)
+			return 8;
+	}
+
+	if (ctx->rt_format) {
+		unsigned int cfg_yuv420 = ctx->rt_format &
+			(VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10);
+
+		if (cfg_yuv420 == VA_RT_FORMAT_YUV420_10)
+			return 10;
+		if (cfg_yuv420 == VA_RT_FORMAT_YUV420)
+			return 8;
+	}
+
+	return ctx->bit_depth;
+}
+
+/*
  * Pick a CAPTURE format. Preference order:
  *  1. linear formats representable as VA images with matching bit depth,
  *     so display interop (dma-buf import) and readback work best,
@@ -345,6 +392,7 @@ static int select_capture_format(struct v4l2r_context *ctx,
 				 struct v4l2r_surface *surface)
 {
 	enum v4l2_buf_type type = ctx->capture_format.type;
+	unsigned int target_depth = capture_target_bit_depth(ctx, surface);
 	const struct v4l2r_format_info *info;
 	struct v4l2_format format = {
 		.type = type,
@@ -362,8 +410,8 @@ static int select_capture_format(struct v4l2r_context *ctx,
 		if (!info || info->interchange)
 			continue;
 
-		bool depth_ok = !ctx->bit_depth ||
-				info->bit_depth == ctx->bit_depth;
+		bool depth_ok = !target_depth ||
+				info->bit_depth == target_depth;
 		int score = 0;
 
 		if (depth_ok)
@@ -382,7 +430,7 @@ static int select_capture_format(struct v4l2r_context *ctx,
 	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &format) >= 0) {
 		info = v4l2r_format_by_pixelformat(v4l2r_format_pixelformat(&format));
 		if (info && !info->interchange &&
-		    (!ctx->bit_depth || info->bit_depth == ctx->bit_depth))
+		    (!target_depth || info->bit_depth == target_depth))
 			best = info->pixelformat;
 	}
 
@@ -1149,10 +1197,16 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 			const struct v4l2r_format_info *info =
 				v4l2r_format_by_pixelformat(
 					v4l2r_format_pixelformat(&ctx->capture_format));
+			bool need_conv = info && !info->va_fourcc && !info->interchange;
+			bool want_nv12_conv = !need_conv && info &&
+				info->bit_depth > 8 &&
+				surface->backing &&
+				surface->backing->pixelformat == V4L2_PIX_FMT_NV12 &&
+				v4l2r_converter_supports(ctx->drv, info->pixelformat);
 
-			if (info && !info->va_fourcc && !info->interchange) {
+			if (need_conv || want_nv12_conv) {
 				v4l2r_convert_setup(ctx);
-				if (!ctx->conv) {
+				if (!ctx->conv && need_conv) {
 					v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
 						   V4L2R_DIAG_UNSUPPORTED,
 						   "capture-format", 0,
@@ -1294,6 +1348,7 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	ctx->picture_width = picture_width;
 	ctx->picture_height = picture_height;
 	ctx->bit_depth = v4l2r_profile_bit_depth(config->profile);
+	ctx->rt_format = config->rt_format;
 	ctx->video_fd = -1;
 	ctx->media_fd = -1;
 	pthread_mutex_init(&ctx->mutex, NULL);

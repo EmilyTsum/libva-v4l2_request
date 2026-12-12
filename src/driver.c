@@ -990,7 +990,10 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 
 	for (int i = 0; i < num_attribs; i++) {
 		if (attrib_list[i].type == VAConfigAttribRTFormat) {
-			if (!(attrib_list[i].value & config->rt_format)) {
+			unsigned int rt_format =
+				attrib_list[i].value & config->rt_format;
+
+			if (!rt_format) {
 				pthread_mutex_lock(&drv->mutex);
 				v4l2r_handles_free(&drv->configs, id);
 				pthread_mutex_unlock(&drv->mutex);
@@ -1001,6 +1004,8 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 					   vaProfileStr(profile));
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 			}
+			config->rt_format = rt_format;
+			config->attributes[0].value = rt_format;
 			continue;
 		}
 
