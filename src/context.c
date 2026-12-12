@@ -964,6 +964,10 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	 * The format converter chain has its own backing rules, keep MMAP
 	 * there.
 	 */
+	if (surface->fgs_pending &&
+	    v4l2r_fgs_wait(surface) != VA_STATUS_SUCCESS)
+		return -EIO;
+
 	if (!ctx->capture_memory) {
 		if (!ctx->conv && surface->backing) {
 			ctx->capture_memory = V4L2_MEMORY_DMABUF;
@@ -1003,7 +1007,9 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 
 			/* A recycled buffer may still be decoding into its
 			 * old memory; let that finish before re-pointing it. */
-			if (recycled && v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS) {
+			if (recycled &&
+			    (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS ||
+			     v4l2r_fgs_drain_index(ctx, index) != VA_STATUS_SUCCESS)) {
 				free_list_push(ctx, index);
 				return -EIO;
 			}
@@ -1038,6 +1044,8 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 		return -EIO;
 	uint64_t t2 = v4l2r_now_ns();
 	if (v4l2r_convert_drain_index(ctx, index) != VA_STATUS_SUCCESS)
+		return -EIO;
+	if (v4l2r_fgs_drain_index(ctx, index) != VA_STATUS_SUCCESS)
 		return -EIO;
 
 	/*
@@ -1562,6 +1570,12 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 			ctx->picture_status : VA_STATUS_ERROR_OPERATION_FAILED;
 		abandoned->status = VASurfaceReady;
 	}
+	if (ctx->in_picture && ctx->pic.display_target && !ctx->enc) {
+		ctx->pic.display_target->decode_status =
+			ctx->picture_status != VA_STATUS_SUCCESS ?
+			ctx->picture_status : VA_STATUS_ERROR_OPERATION_FAILED;
+		ctx->pic.display_target->status = VASurfaceReady;
+	}
 
 	/* Finish the last frames before STREAMOFF cancels the queue. The VA
 	 * surfaces may still be downloaded after this context goes away. Keep
@@ -1577,6 +1591,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 			}
 		}
 		v4l2r_wait_completed(ctx, ctx->submitted);
+		v4l2r_fgs_drain_all(ctx);
 		for (unsigned int i = 0; i < ctx->nb_captures; i++) {
 			surface = ctx->captures[i].surface;
 			if (!surface)
@@ -1598,6 +1613,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 		}
 	}
 
+	v4l2r_fgs_destroy(ctx);
 	v4l2r_convert_destroy(ctx);
 	v4l2r_vpp_destroy(ctx);
 	v4l2r_enc_destroy(ctx);
@@ -1712,7 +1728,8 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 		}
 	}
 	if (ctx->enc && surface->ctx && surface->ctx->in_picture &&
-	    surface->ctx->pic.target == surface) {
+	    (surface->ctx->pic.target == surface ||
+	     surface->ctx->pic.display_target == surface)) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_DEBUG, V4L2R_DIAG_CLIENT,
 			   "begin-picture", 0,
 			   "encode source 0x%08x is currently rendering",
@@ -1818,15 +1835,21 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 		status = ctx->enc ? v4l2r_enc_end_picture(ctx) :
 			 ctx->vpp ? v4l2r_vpp_end_picture(ctx) :
 			 ctx->codec->end_picture(ctx);
-	if (status != VA_STATUS_SUCCESS && ctx->pic.target && !ctx->enc) {
-		ctx->pic.target->decode_status = status;
-		/* Render may reject the next slice without calling the queue
-		 * engine. Earlier slices can still own a held CAPTURE buffer. */
-		int index = ctx->pic.target->capture_index;
-		pthread_mutex_lock(&ctx->mutex);
-		if (index >= 0 && (ctx->queued_capture & (UINT64_C(1) << index)))
-			v4l2r_context_fail(ctx);
-		pthread_mutex_unlock(&ctx->mutex);
+	if (status != VA_STATUS_SUCCESS && !ctx->enc) {
+		if (ctx->pic.target) {
+			ctx->pic.target->decode_status = status;
+			/* Render may reject the next slice without calling the queue
+			 * engine. Earlier slices can still own a held CAPTURE buffer. */
+			int index = ctx->pic.target->capture_index;
+			pthread_mutex_lock(&ctx->mutex);
+			if (index >= 0 && (ctx->queued_capture & (UINT64_C(1) << index)))
+				v4l2r_context_fail(ctx);
+			pthread_mutex_unlock(&ctx->mutex);
+		}
+		if (ctx->pic.display_target) {
+			ctx->pic.display_target->decode_status = status;
+			ctx->pic.display_target->status = VASurfaceReady;
+		}
 	}
 
 	if (ctx->enc) {
