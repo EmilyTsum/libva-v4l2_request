@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Main10 RT-format negotiation and pre-decode export on a native-P010 mock
- * decoder. Verifies that:
+/* Main10 RT-format negotiation, P010->NV12 converter discovery, and pinned
+ * backing validation on a native-P010 mock decoder. Verifies that:
  *  1. A Main10 config created with VA_RT_FORMAT_YUV420 and an 8-bit NV12
  *     surface exported before first decode negotiates NV12 on CAPTURE and
  *     binds in DMABUF mode without failing the context.
@@ -8,10 +8,17 @@
  *     surface (both pre-exported DMABUF and default MMAP) keeps the direct
  *     native P010 CAPTURE path.
  *  3. A Main10 config created with no explicit RT format (YUV420 | YUV420_10)
- *     honors a pre-exported 8-bit NV12 surface backing and negotiates NV12. */
+ *     honors a pre-exported 8-bit NV12 surface backing and negotiates NV12.
+ *  4. A P010-only decoder paired with a P010->NV12-only converter (no other
+ *     non-VA-fourcc input) discovers the converter and converts in place into
+ *     a compatible client-owned linear NV12 PRIME2 surface.
+ *  5. A linear 64x64 PRIME2 NV12 import with 2 separate objects (Y=4096,
+ *     UV=2048, pitch 64) fails bind cleanly instead of freeing or replacing
+ *     the client-owned backing when the converter requires single-plane NV12. */
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,9 +32,37 @@
 
 #if HAVE_V4L2_PIX_FMT_P010 && HAVE_V4L2_CTRL_HEVC
 
+#define MOCK_CONVERTER_PATH "/dev/video1"
+#define MAX_TRACKED_FDS 1024
+
+int __real_access(const char *pathname, int mode);
+int __real_open(const char *pathname, int flags, ...);
+int __real_open64(const char *pathname, int flags, ...);
+int __real___open_2(const char *pathname, int flags);
+int __real___open64_2(const char *pathname, int flags);
+int __real_close(int fd);
+int __real_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+
+static bool mock_decoder_p010_only;
+static bool mock_converter_enabled;
+static bool mock_converter_extra_nv16;
+static bool conv_fd_map[MAX_TRACKED_FDS];
+
 static struct v4l2_format current_output_fmt;
 static struct v4l2_format current_capture_fmt;
+static struct v4l2_format conv_output_fmt;
+static struct v4l2_format conv_capture_fmt;
 static uint32_t next_capture_index;
+static unsigned int conv_qbuf_out_count;
+static unsigned int conv_qbuf_cap_count;
+static int conv_last_cap_fd;
+static uint32_t conv_last_cap_index;
+static bool conv_dqbuf_ready;
+
+static bool is_conv_fd(int fd)
+{
+    return fd >= 0 && fd < MAX_TRACKED_FDS && conv_fd_map[fd];
+}
 
 static void fill_pix_mp(struct v4l2_pix_format_mplane *pix)
 {
@@ -45,6 +80,8 @@ static void fill_pix_mp(struct v4l2_pix_format_mplane *pix)
 
 static void reset_mock_device(void)
 {
+    memset(conv_fd_map, 0, sizeof(conv_fd_map));
+
     memset(&current_output_fmt, 0, sizeof(current_output_fmt));
     current_output_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     current_output_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_HEVC_SLICE;
@@ -61,16 +98,214 @@ static void reset_mock_device(void)
     current_capture_fmt.fmt.pix_mp.height = 64;
     fill_pix_mp(&current_capture_fmt.fmt.pix_mp);
 
+    memset(&conv_output_fmt, 0, sizeof(conv_output_fmt));
+    memset(&conv_capture_fmt, 0, sizeof(conv_capture_fmt));
     next_capture_index = 0;
+    conv_qbuf_out_count = 0;
+    conv_qbuf_cap_count = 0;
+    conv_last_cap_fd = -1;
+    conv_last_cap_index = 0;
+    conv_dqbuf_ready = false;
+}
+
+int __wrap_access(const char *pathname, int mode)
+{
+    if (pathname && strncmp(pathname, "/dev/video", 10) == 0) {
+        if (mock_converter_enabled && strcmp(pathname, MOCK_CONVERTER_PATH) == 0)
+            return 0;
+        errno = ENOENT;
+        return -1;
+    }
+    return __real_access(pathname, mode);
+}
+
+static int open_maybe_conv(const char *pathname, int flags, mode_t mode, bool has_mode)
+{
+    if (mock_converter_enabled && pathname &&
+        strcmp(pathname, MOCK_CONVERTER_PATH) == 0) {
+        int fd = __real_open("/dev/null", O_RDWR | O_CLOEXEC);
+
+        if (fd >= 0 && fd < MAX_TRACKED_FDS)
+            conv_fd_map[fd] = true;
+        return fd;
+    }
+    return has_mode ? __real_open(pathname, flags, mode) :
+                      __real_open(pathname, flags);
+}
+
+int __wrap_open(const char *pathname, int flags, ...)
+{
+    mode_t mode = 0;
+    bool has_mode = (flags & O_CREAT) != 0;
+
+    if (has_mode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    return open_maybe_conv(pathname, flags, mode, has_mode);
+}
+
+int __wrap_open64(const char *pathname, int flags, ...)
+{
+    mode_t mode = 0;
+    bool has_mode = (flags & O_CREAT) != 0;
+
+    if (has_mode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    return open_maybe_conv(pathname, flags, mode, has_mode);
+}
+
+int __wrap___open_2(const char *pathname, int flags)
+{
+    return open_maybe_conv(pathname, flags, 0, false);
+}
+
+int __wrap___open64_2(const char *pathname, int flags)
+{
+    return open_maybe_conv(pathname, flags, 0, false);
+}
+
+int __wrap_close(int fd)
+{
+    if (fd >= 0 && fd < MAX_TRACKED_FDS)
+        conv_fd_map[fd] = false;
+    return __real_close(fd);
+}
+
+int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+    if (nfds == 1 && is_conv_fd(fds[0].fd)) {
+        fds[0].revents = fds[0].events;
+        return 1;
+    }
+    return __real_poll(fds, nfds, timeout);
+}
+
+static int conv_ioctl(unsigned long request, void *arg)
+{
+    switch (request) {
+    case VIDIOC_QUERYCAP: {
+        struct v4l2_capability *cap = arg;
+
+        memset(cap, 0, sizeof(*cap));
+        snprintf((char *)cap->driver, sizeof(cap->driver), "mock-conv");
+        snprintf((char *)cap->card, sizeof(cap->card), "mock-p010-conv");
+        cap->capabilities = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING |
+                            V4L2_CAP_DEVICE_CAPS;
+        cap->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
+        return 0;
+    }
+
+    case VIDIOC_ENUM_FMT: {
+        struct v4l2_fmtdesc *desc = arg;
+
+        if (desc->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+            if (desc->index == 0) {
+                desc->pixelformat = V4L2_PIX_FMT_P010;
+                return 0;
+            }
+            if (mock_converter_extra_nv16 && desc->index == 1) {
+                desc->pixelformat = V4L2_PIX_FMT_NV16;
+                return 0;
+            }
+            errno = EINVAL;
+            return -1;
+        }
+        if (desc->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+            if (desc->index == 0) {
+                desc->pixelformat = V4L2_PIX_FMT_NV12;
+                return 0;
+            }
+            errno = EINVAL;
+            return -1;
+        }
+        errno = EINVAL;
+        return -1;
+    }
+
+    case VIDIOC_S_FMT: {
+        struct v4l2_format *fmt = arg;
+
+        if (fmt->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+            if (fmt->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_P010) {
+                errno = EINVAL;
+                return -1;
+            }
+            fill_pix_mp(&fmt->fmt.pix_mp);
+            conv_output_fmt = *fmt;
+            return 0;
+        }
+        if (fmt->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+            if (fmt->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12) {
+                errno = EINVAL;
+                return -1;
+            }
+            fill_pix_mp(&fmt->fmt.pix_mp);
+            conv_capture_fmt = *fmt;
+            return 0;
+        }
+        errno = EINVAL;
+        return -1;
+    }
+
+    case VIDIOC_REQBUFS:
+    case VIDIOC_STREAMON:
+    case VIDIOC_STREAMOFF:
+        return 0;
+
+    case VIDIOC_QBUF: {
+        struct v4l2_buffer *buf = arg;
+
+        if (buf->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+            conv_qbuf_out_count++;
+            return 0;
+        }
+        if (buf->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+            conv_qbuf_cap_count++;
+            conv_last_cap_fd = buf->m.planes[0].m.fd;
+            conv_last_cap_index = buf->index;
+            conv_dqbuf_ready = true;
+            return 0;
+        }
+        errno = EINVAL;
+        return -1;
+    }
+
+    case VIDIOC_DQBUF: {
+        struct v4l2_buffer *buf = arg;
+
+        if (!conv_dqbuf_ready) {
+            errno = EAGAIN;
+            return -1;
+        }
+        buf->index = conv_last_cap_index;
+        buf->flags = 0;
+        if (buf->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+            conv_dqbuf_ready = false;
+        return 0;
+    }
+
+    default:
+        errno = ENOTTY;
+        return -1;
+    }
 }
 
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
-    (void)fd;
     va_list ap;
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+
+    if (is_conv_fd(fd))
+        return conv_ioctl(request, arg);
 
     switch (request) {
     case VIDIOC_QUERYCAP: {
@@ -96,12 +331,12 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
             return -1;
         }
         if (desc->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-            /* Offer native P010 first, then NV12. */
+            /* Offer native P010 first, then NV12 (unless P010-only mode). */
             if (desc->index == 0) {
                 desc->pixelformat = V4L2_PIX_FMT_P010;
                 return 0;
             }
-            if (desc->index == 1) {
+            if (!mock_decoder_p010_only && desc->index == 1) {
                 desc->pixelformat = V4L2_PIX_FMT_NV12;
                 return 0;
             }
@@ -148,7 +383,8 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         if (fmt->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
             uint32_t pf = fmt->fmt.pix_mp.pixelformat;
 
-            if (pf != V4L2_PIX_FMT_NV12 && pf != V4L2_PIX_FMT_P010) {
+            if (pf != V4L2_PIX_FMT_P010 &&
+                (mock_decoder_p010_only || pf != V4L2_PIX_FMT_NV12)) {
                 errno = EINVAL;
                 return -1;
             }
@@ -278,7 +514,7 @@ static struct v4l2r_driver drv;
 static struct VADriverContext va;
 static char mock_video_path[64];
 
-static void driver_setup(void)
+static void driver_setup(bool probe_converter_live)
 {
     int tmpfd;
 
@@ -306,7 +542,7 @@ static void driver_setup(void)
     drv.decoders[0].pixelformats[0] = V4L2_PIX_FMT_HEVC_SLICE;
     drv.decoders[0].nb_pixelformats = 1;
     drv.decoders[0].hevc_10bit = true;
-    drv.converter_probed = true;
+    drv.converter_probed = !probe_converter_live;
     drv.encoders_probed = true;
     drv.p010_probed = true;
     drv.p010_native = true;
@@ -326,7 +562,7 @@ static void driver_teardown(void)
     pthread_mutex_destroy(&drv.mutex);
     if (mock_video_path[0]) {
         unlink(mock_video_path);
-        mock_video_path[0] = '\0';
+        mock_video_path[0] = 0;
     }
 }
 
@@ -344,8 +580,11 @@ static void run_case(unsigned int config_rt, unsigned int surface_rt,
     struct v4l2r_context *ctx;
     struct v4l2r_surface *surface;
 
+    mock_decoder_p010_only = false;
+    mock_converter_enabled = false;
+    mock_converter_extra_nv16 = false;
     reset_mock_device();
-    driver_setup();
+    driver_setup(false);
 
     assert(v4l2r_CreateConfig(&va, VAProfileHEVCMain10, VAEntrypointVLD,
                               config_rt ? &attrib : NULL,
@@ -390,6 +629,227 @@ static void run_case(unsigned int config_rt, unsigned int surface_rt,
     driver_teardown();
 }
 
+/* Scenario 1: P010-only decoder + P010->NV12-only converter (no other
+ * non-VA-fourcc input) discovers the converter and converts in place into
+ * a compatible client-owned linear NV12 PRIME2 surface. */
+static void run_p010_only_converter_case(void)
+{
+    VAConfigAttrib attrib = {
+        .type = VAConfigAttribRTFormat,
+        .value = VA_RT_FORMAT_YUV420,
+    };
+    VAConfigID cfg = VA_INVALID_ID;
+    VAContextID cid = VA_INVALID_ID;
+    VASurfaceID sid = VA_INVALID_ID;
+    struct v4l2r_context *ctx;
+    struct v4l2r_surface *surface;
+    struct v4l2r_surface_backing *orig_backing;
+    int obj_fd;
+    int orig_fd;
+    VADRMPRIMESurfaceDescriptor desc;
+    VASurfaceAttrib sattrs[2];
+
+    mock_decoder_p010_only = true;
+    mock_converter_enabled = true;
+    mock_converter_extra_nv16 = false;
+    reset_mock_device();
+    driver_setup(true);
+
+    /* Discovery must accept a converter whose only input is P010. */
+    assert(v4l2r_converter_available(&drv));
+    assert(v4l2r_converter_supports(&drv, V4L2_PIX_FMT_P010));
+
+    obj_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    assert(obj_fd >= 0);
+
+    memset(&desc, 0, sizeof(desc));
+    desc.fourcc = VA_FOURCC_NV12;
+    desc.width = 64;
+    desc.height = 64;
+    desc.num_objects = 1;
+    desc.objects[0].fd = obj_fd;
+    desc.objects[0].size = 64 * 64 * 3 / 2;
+    desc.objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+    desc.num_layers = 1;
+    desc.layers[0].drm_format = DRM_FORMAT_NV12;
+    desc.layers[0].num_planes = 2;
+    desc.layers[0].object_index[0] = 0;
+    desc.layers[0].offset[0] = 0;
+    desc.layers[0].pitch[0] = 64;
+    desc.layers[0].object_index[1] = 0;
+    desc.layers[0].offset[1] = 64 * 64;
+    desc.layers[0].pitch[1] = 64;
+
+    memset(sattrs, 0, sizeof(sattrs));
+    sattrs[0].type = VASurfaceAttribMemoryType;
+    sattrs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    sattrs[0].value.type = VAGenericValueTypeInteger;
+    sattrs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+    sattrs[1].type = VASurfaceAttribExternalBufferDescriptor;
+    sattrs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    sattrs[1].value.type = VAGenericValueTypePointer;
+    sattrs[1].value.value.p = &desc;
+
+    assert(v4l2r_CreateConfig(&va, VAProfileHEVCMain10, VAEntrypointVLD,
+                              &attrib, 1, &cfg) == VA_STATUS_SUCCESS);
+    assert(v4l2r_CreateSurfaces2(&va, VA_RT_FORMAT_YUV420, 64, 64, &sid, 1,
+                                 sattrs, 2) == VA_STATUS_SUCCESS);
+    assert(!close(obj_fd));
+
+    surface = V4L2R_SURFACE(&drv, sid);
+    assert(surface && surface->backing);
+    orig_backing = surface->backing;
+    orig_fd = orig_backing->dmabuf_fd[0];
+
+    assert(v4l2r_CreateContext(&va, cfg, 64, 64, VA_PROGRESSIVE,
+                               &sid, 1, &cid) == VA_STATUS_SUCCESS);
+    ctx = V4L2R_CONTEXT(&drv, cid);
+    assert(ctx);
+
+    assert(v4l2r_context_bind_surface(ctx, surface) == VA_STATUS_SUCCESS);
+    assert(!ctx->failed);
+    assert(ctx->streaming);
+    assert(ctx->conv != NULL);
+    assert(v4l2r_format_pixelformat(&ctx->capture_format) == V4L2_PIX_FMT_P010);
+    assert(v4l2r_format_pixelformat(&ctx->conv->capture_format) ==
+           V4L2_PIX_FMT_NV12);
+    assert(ctx->capture_memory == V4L2_MEMORY_MMAP);
+    assert(surface->backing == orig_backing);
+    assert(surface->backing->dmabuf_fd[0] == orig_fd);
+
+    /* Kick conversion and verify it targets the original client-owned fd. */
+    v4l2r_convert_kick(ctx, surface->capture_index);
+    assert(surface->convert_pending);
+    assert(conv_qbuf_out_count == 1);
+    assert(conv_qbuf_cap_count == 1);
+    assert(conv_last_cap_fd == orig_fd);
+    assert(surface->backing == orig_backing);
+
+    assert(v4l2r_convert_wait(surface) == VA_STATUS_SUCCESS);
+    assert(!surface->convert_pending);
+    assert(surface->decode_status == VA_STATUS_SUCCESS);
+
+    assert(v4l2r_DestroyContext(&va, cid) == VA_STATUS_SUCCESS);
+    assert(v4l2r_DestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    assert(v4l2r_DestroyConfig(&va, cfg) == VA_STATUS_SUCCESS);
+    driver_teardown();
+}
+
+/* Scenario 2: Linear 64x64 PRIME2 NV12 import with 2 separate objects
+ * (Y=4096, UV=2048, pitch 64) on a P010-only decoder with a single-plane
+ * NV12 converter must fail cleanly without freeing or replacing the
+ * client-owned backing. */
+static void run_incompatible_prime2_converter_case(void)
+{
+    VAConfigAttrib attrib = {
+        .type = VAConfigAttribRTFormat,
+        .value = VA_RT_FORMAT_YUV420,
+    };
+    VAConfigID cfg = VA_INVALID_ID;
+    VAContextID cid = VA_INVALID_ID;
+    VASurfaceID sid = VA_INVALID_ID;
+    struct v4l2r_context *ctx;
+    struct v4l2r_surface *surface;
+    struct v4l2r_surface_backing *orig_backing;
+    int fd_y, fd_uv;
+    int orig_fd0, orig_fd1;
+    VADRMPRIMESurfaceDescriptor desc;
+    VASurfaceAttrib sattrs[2];
+
+    mock_decoder_p010_only = true;
+    mock_converter_enabled = true;
+    mock_converter_extra_nv16 = true;
+    reset_mock_device();
+    driver_setup(true);
+
+    assert(v4l2r_converter_available(&drv));
+    assert(v4l2r_converter_supports(&drv, V4L2_PIX_FMT_P010));
+
+    fd_y = open("/dev/null", O_RDWR | O_CLOEXEC);
+    fd_uv = open("/dev/null", O_RDWR | O_CLOEXEC);
+    assert(fd_y >= 0 && fd_uv >= 0);
+
+    memset(&desc, 0, sizeof(desc));
+    desc.fourcc = VA_FOURCC_NV12;
+    desc.width = 64;
+    desc.height = 64;
+    desc.num_objects = 2;
+    desc.objects[0].fd = fd_y;
+    desc.objects[0].size = 4096;
+    desc.objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+    desc.objects[1].fd = fd_uv;
+    desc.objects[1].size = 2048;
+    desc.objects[1].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+    desc.num_layers = 2;
+    desc.layers[0].drm_format = DRM_FORMAT_R8;
+    desc.layers[0].num_planes = 1;
+    desc.layers[0].object_index[0] = 0;
+    desc.layers[0].offset[0] = 0;
+    desc.layers[0].pitch[0] = 64;
+    desc.layers[1].drm_format = DRM_FORMAT_GR88;
+    desc.layers[1].num_planes = 1;
+    desc.layers[1].object_index[0] = 1;
+    desc.layers[1].offset[0] = 0;
+    desc.layers[1].pitch[0] = 64;
+
+    memset(sattrs, 0, sizeof(sattrs));
+    sattrs[0].type = VASurfaceAttribMemoryType;
+    sattrs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    sattrs[0].value.type = VAGenericValueTypeInteger;
+    sattrs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+    sattrs[1].type = VASurfaceAttribExternalBufferDescriptor;
+    sattrs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    sattrs[1].value.type = VAGenericValueTypePointer;
+    sattrs[1].value.value.p = &desc;
+
+    assert(v4l2r_CreateConfig(&va, VAProfileHEVCMain10, VAEntrypointVLD,
+                              &attrib, 1, &cfg) == VA_STATUS_SUCCESS);
+    assert(v4l2r_CreateSurfaces2(&va, VA_RT_FORMAT_YUV420, 64, 64, &sid, 1,
+                                 sattrs, 2) == VA_STATUS_SUCCESS);
+    assert(!close(fd_y));
+    assert(!close(fd_uv));
+
+    surface = V4L2R_SURFACE(&drv, sid);
+    assert(surface && surface->backing);
+    orig_backing = surface->backing;
+    assert(orig_backing->imported);
+    assert(orig_backing->nb_planes == 2);
+    orig_fd0 = orig_backing->dmabuf_fd[0];
+    orig_fd1 = orig_backing->dmabuf_fd[1];
+
+    assert(v4l2r_CreateContext(&va, cfg, 64, 64, VA_PROGRESSIVE,
+                               &sid, 1, &cid) == VA_STATUS_SUCCESS);
+    ctx = V4L2R_CONTEXT(&drv, cid);
+    assert(ctx);
+
+    /* Bind must refuse the incompatible 2-object layout instead of replacing it. */
+    assert(v4l2r_context_bind_surface(ctx, surface) ==
+           VA_STATUS_ERROR_OPERATION_FAILED);
+    assert(ctx->failed);
+    assert(ctx->conv != NULL);
+    assert(conv_qbuf_out_count == 0);
+    assert(conv_qbuf_cap_count == 0);
+    assert(surface->backing == orig_backing);
+    assert(surface->backing->nb_planes == 2);
+    assert(surface->backing->dmabuf_fd[0] == orig_fd0);
+    assert(surface->backing->dmabuf_fd[1] == orig_fd1);
+
+    /* Direct v4l2r_surface_convert_backing() must also refuse and preserve it. */
+    surface->ctx = ctx;
+    assert(v4l2r_surface_convert_backing(&drv, surface) ==
+           VA_STATUS_ERROR_OPERATION_FAILED);
+    surface->ctx = NULL;
+    assert(surface->backing == orig_backing);
+    assert(surface->backing->nb_planes == 2);
+    assert(surface->backing->dmabuf_fd[0] == orig_fd0);
+    assert(surface->backing->dmabuf_fd[1] == orig_fd1);
+
+    assert(v4l2r_DestroyContext(&va, cid) == VA_STATUS_SUCCESS);
+    assert(v4l2r_DestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    assert(v4l2r_DestroyConfig(&va, cfg) == VA_STATUS_SUCCESS);
+    driver_teardown();
+}
+
 int main(void)
 {
     struct rlimit core = { 0, 0 };
@@ -412,6 +872,13 @@ int main(void)
      * must honor the exported NV12 backing rather than forcing P010. */
     run_case(0, VA_RT_FORMAT_YUV420, true,
              V4L2_PIX_FMT_NV12, DRM_FORMAT_NV12);
+
+    /* P010-only decoder + P010->NV12-only converter discovery & conversion. */
+    run_p010_only_converter_case();
+
+    /* Incompatible 2-object PRIME2 NV12 import must fail cleanly without
+     * replacing the client-owned backing. */
+    run_incompatible_prime2_converter_case();
 
     return 0;
 }

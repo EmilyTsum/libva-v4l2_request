@@ -858,25 +858,40 @@ static int capture_wait_readers(struct v4l2r_context *ctx,
  * through vaExportSurfaceHandle(), and the kernel refuses an imported
  * dma-buf smaller than sizeimage.
  */
-static bool backing_matches_capture(const struct v4l2r_context *ctx,
-				    const struct v4l2r_surface_backing *backing)
+bool v4l2r_backing_matches_format(const struct v4l2r_context *ctx,
+				  const struct v4l2_format *fmt,
+				  const struct v4l2r_surface_backing *backing)
 {
-	const struct v4l2_format *fmt = &ctx->capture_format;
 	bool mplane = V4L2_TYPE_IS_MULTIPLANAR(fmt->type);
 	unsigned int nb_planes = mplane ? fmt->fmt.pix_mp.num_planes : 1;
+	uint32_t width = v4l2r_format_width(fmt);
+	uint32_t height = v4l2r_format_height(fmt);
+	uint32_t pitch = v4l2r_format_bytesperline(fmt);
 
 	if (backing->pixelformat != v4l2r_format_pixelformat(fmt) ||
-	    backing->width != v4l2r_format_width(fmt) ||
-	    backing->height != v4l2r_format_height(fmt) ||
-	    backing->pitch != v4l2r_format_bytesperline(fmt))
+	    backing->width != width ||
+	    backing->height != height ||
+	    backing->pitch != pitch)
 		return false;
 
 	/* Say which check failed: the callers only print the layout above. */
 	if (backing->nb_planes != nb_planes) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_CLIENT,
 			   "backing-match", 0,
-			   "backing has %u plane(s), the CAPTURE format %u",
+			   "backing has %u plane(s), the format needs %u",
 			   backing->nb_planes, nb_planes);
+		return false;
+	}
+
+	if (backing->imported && nb_planes == 1 &&
+	    (backing->plane_obj[0] != 0 || backing->plane_obj[1] != 0 ||
+	     backing->plane_offset[0] != 0 ||
+	     (uint64_t)backing->plane_offset[1] != (uint64_t)pitch * height ||
+	     backing->plane_pitch[0] != pitch ||
+	     backing->plane_pitch[1] != pitch)) {
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_CLIENT,
+			   "backing-match", 0,
+			   "imported backing plane layout does not match contiguous format");
 		return false;
 	}
 
@@ -888,13 +903,19 @@ static bool backing_matches_capture(const struct v4l2r_context *ctx,
 		if (backing->plane_size[i] < sizeimage) {
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_CLIENT,
 				   "backing-match", 0,
-				   "backing plane %u is %u bytes, the CAPTURE format needs %u",
+				   "backing plane %u is %u bytes, the format needs %u",
 				   i, (unsigned int)backing->plane_size[i], sizeimage);
 			return false;
 		}
 	}
 
 	return true;
+}
+
+static bool backing_matches_capture(const struct v4l2r_context *ctx,
+				    const struct v4l2r_surface_backing *backing)
+{
+	return v4l2r_backing_matches_format(ctx, &ctx->capture_format, backing);
 }
 
 /*
@@ -1024,9 +1045,18 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 			ctx->capture_memory = V4L2_MEMORY_MMAP;
 		}
 	}
-	if (!ctx->conv && surface->backing &&
-	    (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
-	     !backing_matches_capture(ctx, surface->backing))) {
+	if (ctx->conv) {
+		if (surface->backing &&
+		    !v4l2r_backing_matches_format(ctx, &ctx->conv->capture_format,
+						  surface->backing)) {
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_CLIENT,
+				   "capture-bind", -EINVAL,
+				   "cannot convert into the already-exported surface layout");
+			return -EINVAL;
+		}
+	} else if (surface->backing &&
+		   (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
+		    !backing_matches_capture(ctx, surface->backing))) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_CLIENT,
 			   "capture-bind", -EINVAL,
 			   "cannot decode into the already-exported surface layout");
@@ -1248,7 +1278,8 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 	/* The decode context provides the real storage now; drop any
 	 * standalone backing from pre-decode export probing. With a
 	 * conversion chain the backing IS the presented storage - keep it
-	 * (v4l2r_surface_convert_backing replaces a mismatched one). In
+	 * (capture_buffer_bind already validated any existing backing against
+	 * the converter destination layout). In
 	 * DMABUF mode the backing IS the CAPTURE buffer's memory, keep it
 	 * too (the buffer holds its own fds, so this only affects the
 	 * client-visible export, which must stay stable). */

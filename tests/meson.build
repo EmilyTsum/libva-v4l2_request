@@ -320,7 +320,10 @@ main10_rt_format = executable('main10-rt-format', 'main10-rt-format.c', driver_s
   c_args: ['-UNDEBUG'],
   include_directories: [root_inc, include_directories('../src')],
   dependencies: [libva_dep, libdrm_dep, threads_dep],
-  link_args: ['-Wl,--wrap=ioctl'])
+  link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=access', '-Wl,--wrap=poll',
+              '-Wl,--wrap=open', '-Wl,--wrap=open64',
+              '-Wl,--wrap=__open_2', '-Wl,--wrap=__open64_2',
+              '-Wl,--wrap=close'])
 test('main10-rt-format', main10_rt_format, timeout: 10,
   env: linear_export_env)
 

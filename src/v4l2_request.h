@@ -361,6 +361,9 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 			    struct v4l2r_surface *surface, bool need_maps,
 			    struct v4l2r_frame_view *view);
 void v4l2r_surface_free_backing(struct v4l2r_surface *surface);
+bool v4l2r_backing_matches_format(const struct v4l2r_context *ctx,
+				  const struct v4l2_format *fmt,
+				  const struct v4l2r_surface_backing *backing);
 
 /* Per CAPTURE buffer state, lives in the context that allocated it. The
  * buffer holds the current decoded content of ->surface, or is free when

@@ -1847,26 +1847,28 @@ VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
 
 	pix_mp = &conv->capture_format.fmt.pix_mp;
 
-	/* Backing left over from pre-decode probing may have the wrong
-	 * size; replace it. */
-	if (surface->backing &&
-	    (surface->backing->pixelformat != V4L2_PIX_FMT_NV12 ||
-	     surface->backing->nb_planes != 1 ||
-	     surface->backing->pitch != pix_mp->plane_fmt[0].bytesperline ||
-	     surface->backing->plane_size[0] < pix_mp->plane_fmt[0].sizeimage))
-		v4l2r_surface_free_backing(surface);
+	/* Never free or replace an existing (client-owned or exported)
+	 * backing: the client holds those dma-bufs and would never see frames
+	 * written into a replacement. */
+	if (surface->backing) {
+		if (v4l2r_backing_matches_format(surface->ctx,
+						 &conv->capture_format,
+						 surface->backing))
+			return VA_STATUS_SUCCESS;
 
-	if (surface->backing)
-		return VA_STATUS_SUCCESS;
+		v4l2r_diag(surface->ctx, V4L2R_DIAG_LEVEL_ERROR,
+			   V4L2R_DIAG_CLIENT, "converter-backing", -EINVAL,
+			   "existing surface backing is incompatible with converter layout");
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
 
 	status = backing_alloc(drv, surface, pix_mp->width, pix_mp->height,
 			       V4L2_PIX_FMT_NV12, 0);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	if (surface->backing->nb_planes != 1 ||
-	    surface->backing->pitch != pix_mp->plane_fmt[0].bytesperline ||
-	    surface->backing->plane_size[0] < pix_mp->plane_fmt[0].sizeimage) {
+	if (!v4l2r_backing_matches_format(surface->ctx, &conv->capture_format,
+					  surface->backing)) {
 		v4l2r_diag(surface->ctx, V4L2R_DIAG_LEVEL_ERROR,
 			   V4L2R_DIAG_UNSUPPORTED, "converter-backing", 0,
 			   "conversion backing layout mismatch (pitch %u vs %u)",

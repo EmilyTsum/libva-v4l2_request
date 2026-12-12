@@ -650,8 +650,10 @@ static bool video_device_is_converter(const char *path,
 		conv->pixelformats[conv->nb_pixelformats++] =
 			fmtdesc.pixelformat;
 
-		/* Only useful if it reads a format we cannot hand out. */
-		if (info && !info->va_fourcc && !info->interchange)
+		/* Useful if it converts a format we cannot hand out directly,
+		 * or downconverts a >8-bit format (e.g. P010) to NV12. */
+		if (info && !info->interchange &&
+		    (!info->va_fourcc || info->bit_depth > 8))
 			src_convertible = true;
 
 		fmtdesc.index++;
