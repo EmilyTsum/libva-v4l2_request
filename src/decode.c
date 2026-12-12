@@ -153,6 +153,10 @@ void v4l2r_context_fail(struct v4l2r_context *ctx)
 	}
 	if (ctx->pic.target && ctx->pic.target->decode_status == VA_STATUS_SUCCESS)
 		ctx->pic.target->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
+	if (ctx->pic.display_target &&
+	    ctx->pic.display_target->decode_status == VA_STATUS_SUCCESS)
+		ctx->pic.display_target->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
+	v4l2r_fgs_fail_locked(ctx);
 }
 
 /* --- queue/dequeue primitives, ctx->mutex must be held --- */
@@ -303,6 +307,8 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
 			 * overlaps subsequent decodes. */
 			if (ctx->conv && surface->decode_status == VA_STATUS_SUCCESS)
 				v4l2r_convert_kick(ctx, buffer.index);
+			if (ctx->fgs)
+				v4l2r_fgs_kick_locked(ctx, buffer.index);
 		}
 	}
 

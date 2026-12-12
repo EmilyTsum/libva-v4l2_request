@@ -384,6 +384,12 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		unsigned int iter = 0;
 		struct v4l2r_context *ctx;
 		while (surface && (ctx = v4l2r_handles_next(&drv->contexts, &iter, NULL))) {
+			if (ctx->in_picture &&
+			    (ctx->pic.target == surface ||
+			     ctx->pic.display_target == surface)) {
+				vpp_busy = true;
+				break;
+			}
 			if (ctx->in_picture && ctx->vpp && ctx->vpp->have_params &&
 			    ctx->vpp->src_surface == surface) {
 				vpp_busy = true;
@@ -401,7 +407,8 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		if (image_busy || vpp_busy)
 			return VA_STATUS_ERROR_SURFACE_BUSY;
 		if (surface->ctx && surface->ctx->in_picture &&
-		    surface->ctx->pic.target == surface)
+		    (surface->ctx->pic.target == surface ||
+		     surface->ctx->pic.display_target == surface))
 			return VA_STATUS_ERROR_SURFACE_BUSY;
 	}
 
@@ -418,6 +425,8 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		 * detached from the surface and returned to the free pool
 		 * for reuse by later decodes. */
 		v4l2r_surface_ready(surface);
+		if (surface->ctx && surface->ctx->fgs)
+			v4l2r_fgs_drain_surface(surface->ctx, surface);
 		if (surface->ctx && surface->capture_index >= 0)
 			v4l2r_context_release_capture(surface->ctx,
 						      surface->capture_index);
@@ -460,7 +469,8 @@ VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 
 	/* A frame held back for reordering reports rendering until submitted. */
 	if (surface->ctx && surface->ctx->in_picture &&
-	    surface->ctx->pic.target == surface) {
+	    (surface->ctx->pic.target == surface ||
+	     surface->ctx->pic.display_target == surface)) {
 		*status = VASurfaceRendering;
 		return VA_STATUS_SUCCESS;
 	}
@@ -468,14 +478,18 @@ VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 	if (flush_status != VA_STATUS_SUCCESS)
 		return flush_status;
 
-	if (surface->ctx && surface->capture_index >= 0 &&
-	    surface->status == VASurfaceRendering)
+	if (surface->ctx &&
+	    ((surface->capture_index >= 0 && surface->status == VASurfaceRendering) ||
+	     surface->fgs_pending))
 		v4l2r_reap_capture(surface->ctx);
+	if (surface->ctx && surface->fgs_pending)
+		v4l2r_fgs_reap(surface->ctx);
 
 	*status = surface->status;
 
-	/* Decoded but not yet run through the format converter. */
-	if (*status == VASurfaceReady && surface->convert_pending)
+	/* Decoded but not yet run through the format converter or FGS. */
+	if (*status == VASurfaceReady &&
+	    (surface->convert_pending || surface->fgs_pending))
 		*status = VASurfaceRendering;
 
 	return VA_STATUS_SUCCESS;
@@ -620,12 +634,19 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
 	/* BeginPicture reserves the target before there is a queued request to
 	 * wait on. Reading/exporting it now would expose old or partial pixels. */
 	if (surface->ctx && surface->ctx->in_picture &&
-	    surface->ctx->pic.target == surface)
+	    (surface->ctx->pic.target == surface ||
+	     surface->ctx->pic.display_target == surface))
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 
 	status = v4l2r_flush_surface(surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
+
+	if (surface->fgs_pending) {
+		status = v4l2r_fgs_wait(surface);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
 
 	if (!surface->ctx || surface->capture_index < 0)
 		return surface->decode_status;
@@ -1903,8 +1924,21 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 
 	if (surface->backing) {
 		struct v4l2r_surface_backing *b = surface->backing;
+		bool layout_ok = true;
 
-		if (b->pixelformat == pixelformat &&
+		if (b->imported) {
+			uint64_t expected_uv_off = (uint64_t)b->pitch * height;
+
+			layout_ok = v4l2r_modifier_is_linear(b->drm_modifier) &&
+				    (b->plane_obj[0] == 0 && b->plane_obj[1] == 0) &&
+				    (b->plane_offset[0] == 0) &&
+				    (b->plane_pitch[0] == b->pitch) &&
+				    (b->plane_pitch[1] == b->pitch) &&
+				    (b->plane_offset[1] == expected_uv_off);
+		}
+
+		if (layout_ok &&
+		    b->pixelformat == pixelformat &&
 		    b->width == width && b->height == height &&
 		    b->nb_planes == 1 &&
 		    (!min_pitch || b->pitch == min_pitch) &&

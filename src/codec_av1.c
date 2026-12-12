@@ -44,9 +44,6 @@ struct av1_context {
 
 	VADecPictureParameterBufferAV1 va_pic;
 	bool have_pic;
-	/* Separate display surface when VA-API splits DPB (current_frame)
-	 * from display output (render_target / current_display_picture). */
-	struct v4l2r_surface *display_target;
 
 	struct v4l2_ctrl_av1_sequence sequence;
 	struct v4l2_ctrl_av1_frame frame;
@@ -821,7 +818,7 @@ static VAStatus av1_begin_picture(struct v4l2r_context *ctx)
 	struct av1_context *codec = ctx->codec_priv;
 
 	codec->have_pic = false;
-	codec->display_target = NULL;
+	ctx->pic.display_target = NULL;
 	codec->num_tiles = 0;
 	codec->nb_va_slices = 0;
 	codec->slices_consumed = 0;
@@ -1077,12 +1074,14 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 
 	if (display_target) {
 		if (status == VA_STATUS_SUCCESS) {
-			status = v4l2r_fgs_run(ctx, codec->pend_pic.target,
-					       display_target, &fg,
-					       apply_grain);
+			status = v4l2r_fgs_schedule(ctx, codec->pend_pic.target,
+						    display_target, &fg,
+						    apply_grain);
 		}
-		display_target->status = VASurfaceReady;
-		display_target->decode_status = status;
+		if (status != VA_STATUS_SUCCESS) {
+			display_target->status = VASurfaceReady;
+			display_target->decode_status = status;
+		}
 	}
 
 	return status;
@@ -1150,6 +1149,9 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 		 * Decode into current_frame so the DPB stays intact, and run
 		 * FGS into display_target once decode completes. */
 		if (ctx->pic.target) {
+			bool apply_grain =
+				!!codec->va_pic.film_grain_info.film_grain_info_fields.bits.apply_grain;
+
 			if (codec->va_pic.current_frame != 0 &&
 			    codec->va_pic.current_frame != VA_INVALID_SURFACE &&
 			    codec->va_pic.current_frame != ctx->pic.target->id) {
@@ -1169,13 +1171,15 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 				    ref_surface->backing->pixelformat !=
 				    v4l2r_format_pixelformat(&ctx->capture_format))
 					v4l2r_surface_free_backing(ref_surface);
-				codec->display_target = ctx->pic.target;
+				ctx->pic.display_target = ctx->pic.target;
 				ctx->pic.target = ref_surface;
 				ref_surface->ctx = ctx;
-			} else if (codec->va_pic.current_display_picture != 0 &&
+			} else if (apply_grain &&
+				   codec->va_pic.current_display_picture != 0 &&
 				   codec->va_pic.current_display_picture != VA_INVALID_SURFACE &&
 				   codec->va_pic.current_display_picture != ctx->pic.target->id) {
-				/* Client passed current_frame as render_target (FFmpeg). */
+				/* Client passed current_frame as render_target (FFmpeg).
+				 * current_display_picture is only valid when apply_grain is set. */
 				struct v4l2r_surface *disp_surface =
 					V4L2R_SURFACE_GET(ctx->drv,
 							  codec->va_pic.current_display_picture);
@@ -1183,7 +1187,7 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 					return VA_STATUS_ERROR_INVALID_SURFACE;
 				if (disp_surface->ctx && disp_surface->ctx != ctx)
 					return VA_STATUS_ERROR_SURFACE_BUSY;
-				codec->display_target = disp_surface;
+				ctx->pic.display_target = disp_surface;
 				disp_surface->ctx = ctx;
 			}
 		}
@@ -1258,7 +1262,7 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 	codec->pend_film_grain = codec->film_grain;
 	codec->pend_has_film_grain = codec->has_film_grain;
 	codec->pend_pic = ctx->pic;
-	codec->pend_display_target = codec->display_target;
+	codec->pend_display_target = ctx->pic.display_target;
 	/*
 	 * Listing the film grain control does not mean a decoder adds the
 	 * grain: AVD takes the control and returns clean frames. Add it on
@@ -1281,10 +1285,10 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 		ctx->pic.target->ctx = ctx;
 		ctx->pic.target->status = VASurfaceRendering;
 	}
-	if (codec->display_target) {
-		codec->display_target->ctx = ctx;
-		codec->display_target->status = VASurfaceRendering;
-		codec->display_target->decode_status = VA_STATUS_SUCCESS;
+	if (ctx->pic.display_target) {
+		ctx->pic.display_target->ctx = ctx;
+		ctx->pic.display_target->status = VASurfaceRendering;
+		ctx->pic.display_target->decode_status = VA_STATUS_SUCCESS;
 	}
 
 	/* AVD picks AV1 references by timestamp and never reads

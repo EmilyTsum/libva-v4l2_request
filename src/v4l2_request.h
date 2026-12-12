@@ -324,6 +324,9 @@ struct v4l2r_surface {
 	/* A finished decode still needs (or is undergoing) format conversion
 	 * into the backing. Protected by ctx->mutex. */
 	bool convert_pending;
+	/* A finished or in-flight decode still needs (or is undergoing) AV1
+	 * film grain synthesis into this display surface. Protected by ctx->mutex. */
+	bool fgs_pending;
 	/* Codec scratch, e.g. the AV1 order hint of the decoded frame. */
 	uint32_t codec_tag;
 };
@@ -394,6 +397,8 @@ struct v4l2r_output_buffer {
 struct v4l2r_picture {
 	struct v4l2r_output_buffer *output;
 	struct v4l2r_surface *target;
+	/* Optional display target when AV1 splits DPB reference and display. */
+	struct v4l2r_surface *display_target;
 	/* Bitmask of CAPTURE buffer indices this frame references, accumulated
 	 * as the codec resolves reference timestamps. Used to mark those
 	 * buffers as needed until this frame completes. */
@@ -995,14 +1000,23 @@ VAStatus v4l2r_convert_drain_index(struct v4l2r_context *ctx, int capture_index)
 /* Wait for the surface's pending conversion to finish. Takes ctx->mutex. */
 VAStatus v4l2r_convert_wait(struct v4l2r_surface *surface);
 
+#define V4L2R_FGS_SLOTS 4
 void v4l2r_fgs_destroy(struct v4l2r_context *ctx);
+void v4l2r_fgs_kick_locked(struct v4l2r_context *ctx, int capture_index);
+void v4l2r_fgs_reap(struct v4l2r_context *ctx);
+VAStatus v4l2r_fgs_wait(struct v4l2r_surface *surface);
+VAStatus v4l2r_fgs_drain_index(struct v4l2r_context *ctx, int capture_index);
+VAStatus v4l2r_fgs_drain_surface(struct v4l2r_context *ctx,
+				 struct v4l2r_surface *surface);
+void v4l2r_fgs_drain_all(struct v4l2r_context *ctx);
+void v4l2r_fgs_fail_locked(struct v4l2r_context *ctx);
 #if HAVE_V4L2_CTRL_AV1
 struct v4l2_ctrl_av1_film_grain;
-VAStatus v4l2r_fgs_run(struct v4l2r_context *ctx,
-		       struct v4l2r_surface *src,
-		       struct v4l2r_surface *dst,
-		       const struct v4l2_ctrl_av1_film_grain *fg,
-		       bool apply_grain);
+VAStatus v4l2r_fgs_schedule(struct v4l2r_context *ctx,
+			    struct v4l2r_surface *src,
+			    struct v4l2r_surface *dst,
+			    const struct v4l2_ctrl_av1_film_grain *fg,
+			    bool apply_grain);
 #endif
 
 /* --- video processing (convert.c) --- */

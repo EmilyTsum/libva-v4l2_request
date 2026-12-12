@@ -452,4 +452,15 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
                   'submit-immediate', 'submit-deferred']
     test('av1-tiles-' + case, av1_tiles, args: [case], timeout: 15)
   endforeach
+  av1_fgs = executable('av1-fgs', 'av1-fgs.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'])
+  foreach case : ['no-grain-unspecified-display', 'endpicture-nonblocking',
+                  'imported-layout', 'destroy-active-display',
+                  'poll-only-cpu-fallback', 'mode-switch-nonblocking',
+                  'imported-invalid-modifier']
+    test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15)
+  endforeach
 endif
