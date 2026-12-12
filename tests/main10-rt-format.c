@@ -33,6 +33,7 @@
 #if HAVE_V4L2_PIX_FMT_P010 && HAVE_V4L2_CTRL_HEVC
 
 #define MOCK_CONVERTER_PATH "/dev/video1"
+#define MOCK_PRIMARY_CONVERTER_PATH "/dev/video2"
 #define MAX_TRACKED_FDS 1024
 
 int __real_access(const char *pathname, int mode);
@@ -46,7 +47,8 @@ int __real_poll(struct pollfd *fds, nfds_t nfds, int timeout);
 static bool mock_decoder_p010_only;
 static bool mock_converter_enabled;
 static bool mock_converter_extra_nv16;
-static bool conv_fd_map[MAX_TRACKED_FDS];
+static bool mock_primary_converter_enabled;
+static int conv_fd_kind[MAX_TRACKED_FDS];
 
 static struct v4l2_format current_output_fmt;
 static struct v4l2_format current_capture_fmt;
@@ -61,7 +63,7 @@ static bool conv_dqbuf_ready;
 
 static bool is_conv_fd(int fd)
 {
-    return fd >= 0 && fd < MAX_TRACKED_FDS && conv_fd_map[fd];
+    return fd >= 0 && fd < MAX_TRACKED_FDS && conv_fd_kind[fd] != 0;
 }
 
 static void fill_pix_mp(struct v4l2_pix_format_mplane *pix)
@@ -80,7 +82,7 @@ static void fill_pix_mp(struct v4l2_pix_format_mplane *pix)
 
 static void reset_mock_device(void)
 {
-    memset(conv_fd_map, 0, sizeof(conv_fd_map));
+    memset(conv_fd_kind, 0, sizeof(conv_fd_kind));
 
     memset(&current_output_fmt, 0, sizeof(current_output_fmt));
     current_output_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -113,6 +115,9 @@ int __wrap_access(const char *pathname, int mode)
     if (pathname && strncmp(pathname, "/dev/video", 10) == 0) {
         if (mock_converter_enabled && strcmp(pathname, MOCK_CONVERTER_PATH) == 0)
             return 0;
+        if (mock_primary_converter_enabled &&
+            strcmp(pathname, MOCK_PRIMARY_CONVERTER_PATH) == 0)
+            return 0;
         errno = ENOENT;
         return -1;
     }
@@ -121,12 +126,15 @@ int __wrap_access(const char *pathname, int mode)
 
 static int open_maybe_conv(const char *pathname, int flags, mode_t mode, bool has_mode)
 {
-    if (mock_converter_enabled && pathname &&
-        strcmp(pathname, MOCK_CONVERTER_PATH) == 0) {
+    if (pathname &&
+        ((mock_converter_enabled && strcmp(pathname, MOCK_CONVERTER_PATH) == 0) ||
+         (mock_primary_converter_enabled &&
+          strcmp(pathname, MOCK_PRIMARY_CONVERTER_PATH) == 0))) {
         int fd = __real_open("/dev/null", O_RDWR | O_CLOEXEC);
 
         if (fd >= 0 && fd < MAX_TRACKED_FDS)
-            conv_fd_map[fd] = true;
+            conv_fd_kind[fd] =
+                strcmp(pathname, MOCK_PRIMARY_CONVERTER_PATH) == 0 ? 2 : 1;
         return fd;
     }
     return has_mode ? __real_open(pathname, flags, mode) :
@@ -174,7 +182,7 @@ int __wrap___open64_2(const char *pathname, int flags)
 int __wrap_close(int fd)
 {
     if (fd >= 0 && fd < MAX_TRACKED_FDS)
-        conv_fd_map[fd] = false;
+        conv_fd_kind[fd] = 0;
     return __real_close(fd);
 }
 
@@ -187,7 +195,7 @@ int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout)
     return __real_poll(fds, nfds, timeout);
 }
 
-static int conv_ioctl(unsigned long request, void *arg)
+static int conv_ioctl(int fd, unsigned long request, void *arg)
 {
     switch (request) {
     case VIDIOC_QUERYCAP: {
@@ -195,7 +203,8 @@ static int conv_ioctl(unsigned long request, void *arg)
 
         memset(cap, 0, sizeof(*cap));
         snprintf((char *)cap->driver, sizeof(cap->driver), "mock-conv");
-        snprintf((char *)cap->card, sizeof(cap->card), "mock-p010-conv");
+        snprintf((char *)cap->card, sizeof(cap->card),
+                 conv_fd_kind[fd] == 2 ? "mock-primary-conv" : "mock-p010-conv");
         cap->capabilities = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING |
                             V4L2_CAP_DEVICE_CAPS;
         cap->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
@@ -208,6 +217,10 @@ static int conv_ioctl(unsigned long request, void *arg)
         if (desc->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
             if (desc->index == 0) {
                 desc->pixelformat = V4L2_PIX_FMT_P010;
+                return 0;
+            }
+            if (conv_fd_kind[fd] == 2 && desc->index == 1) {
+                desc->pixelformat = V4L2_PIX_FMT_NV16;
                 return 0;
             }
             if (mock_converter_extra_nv16 && desc->index == 1) {
@@ -305,7 +318,7 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     va_end(ap);
 
     if (is_conv_fd(fd))
-        return conv_ioctl(request, arg);
+        return conv_ioctl(fd, request, arg);
 
     switch (request) {
     case VIDIOC_QUERYCAP: {
@@ -583,6 +596,7 @@ static void run_case(unsigned int config_rt, unsigned int surface_rt,
     mock_decoder_p010_only = false;
     mock_converter_enabled = false;
     mock_converter_extra_nv16 = false;
+    mock_primary_converter_enabled = false;
     reset_mock_device();
     driver_setup(false);
 
@@ -850,6 +864,25 @@ static void run_incompatible_prime2_converter_case(void)
     driver_teardown();
 }
 
+static void run_converter_preference_case(void)
+{
+    reset_mock_device();
+    mock_converter_extra_nv16 = false;
+    mock_converter_enabled = true;
+    mock_primary_converter_enabled = true;
+    driver_setup(true);
+
+    /* /dev/video1 is P010-only while /dev/video2 supports NV15 + P010.
+     * Discovery must keep scanning past the P010-only fallback and pick
+     * /dev/video2 so non-VA-fourcc formats (NV15) are not shadowed. */
+    assert(v4l2r_converter_available(&drv));
+    assert(strcmp(drv.converter.video_path, MOCK_PRIMARY_CONVERTER_PATH) == 0);
+    assert(v4l2r_converter_supports(&drv, V4L2_PIX_FMT_NV16));
+    assert(v4l2r_converter_supports(&drv, V4L2_PIX_FMT_P010));
+
+    driver_teardown();
+}
+
 int main(void)
 {
     struct rlimit core = { 0, 0 };
@@ -879,6 +912,9 @@ int main(void)
     /* Incompatible 2-object PRIME2 NV12 import must fail cleanly without
      * replacing the client-owned backing. */
     run_incompatible_prime2_converter_case();
+
+    /* Prefer non-VA-fourcc converter over earlier P010-only fallback. */
+    run_converter_preference_case();
 
     return 0;
 }
