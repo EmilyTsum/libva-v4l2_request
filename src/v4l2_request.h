@@ -239,9 +239,11 @@ struct v4l2r_decoder {
  */
 struct v4l2r_converter {
 	char video_path[256];
+	char media_path[256];
 	char card[32];
 	uint32_t pixelformats[V4L2R_MAX_PIXELFORMATS];
 	unsigned int nb_pixelformats;
+	bool has_av1_film_grain;
 };
 
 /*
@@ -322,6 +324,9 @@ struct v4l2r_surface {
 	/* A finished decode still needs (or is undergoing) format conversion
 	 * into the backing. Protected by ctx->mutex. */
 	bool convert_pending;
+	/* A finished or in-flight decode still needs (or is undergoing) AV1
+	 * film grain synthesis into this display surface. Protected by ctx->mutex. */
+	bool fgs_pending;
 	/* Codec scratch, e.g. the AV1 order hint of the decoded frame. */
 	uint32_t codec_tag;
 };
@@ -395,6 +400,8 @@ struct v4l2r_output_buffer {
 struct v4l2r_picture {
 	struct v4l2r_output_buffer *output;
 	struct v4l2r_surface *target;
+	/* Optional display target when AV1 splits DPB reference and display. */
+	struct v4l2r_surface *display_target;
 	/* Bitmask of CAPTURE buffer indices this frame references, accumulated
 	 * as the codec resolves reference timestamps. Used to mark those
 	 * buffers as needed until this frame completes. */
@@ -507,6 +514,9 @@ struct v4l2r_context {
 	 * consumable); see convert.c. */
 	struct v4l2r_convert *conv;
 
+	/* On-demand AV1 Film Grain Synthesis M2M scaler state; see convert.c. */
+	struct v4l2r_fgs *fgs;
+
 	/* Video processing state for VAEntrypointVideoProc contexts; such
 	 * contexts have no codec, decoder device or queues. See convert.c. */
 	struct v4l2r_vpp *vpp;
@@ -575,6 +585,11 @@ enum v4l2r_h264_high10_mode {
 };
 
 bool v4l2r_probe_h264_10bit(int fd, uint32_t output_type);
+
+/* Whether the video node is a request decoder: an M2M device whose OUTPUT
+ * queue takes requests and reads a coded format some codec handles. */
+bool v4l2r_video_device_is_request_decoder(const char *path,
+					   struct v4l2r_decoder *decoder);
 
 /* --- in-driver concurrency instrumentation (api.c); issue #36, AC2 ---
  *
@@ -967,6 +982,7 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index);
  * never pay for the scan. */
 bool v4l2r_converter_available(struct v4l2r_driver *drv);
 bool v4l2r_tenbit_via_converter(struct v4l2r_driver *drv);
+bool v4l2r_converter_has_av1_fgs(struct v4l2r_driver *drv);
 
 /* Whether the detected converter can read this pixelformat. */
 bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat);
@@ -987,6 +1003,25 @@ VAStatus v4l2r_convert_drain_index(struct v4l2r_context *ctx, int capture_index)
 
 /* Wait for the surface's pending conversion to finish. Takes ctx->mutex. */
 VAStatus v4l2r_convert_wait(struct v4l2r_surface *surface);
+
+#define V4L2R_FGS_SLOTS 4
+void v4l2r_fgs_destroy(struct v4l2r_context *ctx);
+void v4l2r_fgs_kick_locked(struct v4l2r_context *ctx, int capture_index);
+void v4l2r_fgs_reap(struct v4l2r_context *ctx);
+VAStatus v4l2r_fgs_wait(struct v4l2r_surface *surface);
+VAStatus v4l2r_fgs_drain_index(struct v4l2r_context *ctx, int capture_index);
+VAStatus v4l2r_fgs_drain_surface(struct v4l2r_context *ctx,
+				 struct v4l2r_surface *surface);
+void v4l2r_fgs_drain_all(struct v4l2r_context *ctx);
+void v4l2r_fgs_fail_locked(struct v4l2r_context *ctx);
+#if HAVE_V4L2_CTRL_AV1
+struct v4l2_ctrl_av1_film_grain;
+VAStatus v4l2r_fgs_schedule(struct v4l2r_context *ctx,
+			    struct v4l2r_surface *src,
+			    struct v4l2r_surface *dst,
+			    const struct v4l2_ctrl_av1_film_grain *fg,
+			    bool apply_grain);
+#endif
 
 /* --- video processing (convert.c) --- */
 
@@ -1083,6 +1118,12 @@ int v4l2r_export_capture_dmabufs(struct v4l2r_context *ctx,
  * destination format (NV12 at the converter CAPTURE layout). */
 VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
 				       struct v4l2r_surface *surface);
+VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
+					    struct v4l2r_surface *surface,
+					    uint32_t pixelformat,
+					    uint32_t width, uint32_t height,
+					    uint32_t min_pitch,
+					    uint32_t min_size);
 
 /* --- codec table --- */
 

@@ -308,6 +308,14 @@ if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1 and (conf.get('HAVE_V4L2_CTRL_H264') 
   test('surface-probe', surface_probe, timeout: 10, env: linear_export_env)
 endif
 
+request_decoder_probe = executable('request-decoder-probe', 'request-decoder-probe.c',
+  driver_sources,
+  c_args: ['-UNDEBUG'],
+  include_directories: [root_inc, include_directories('../src')],
+  dependencies: [libva_dep, libdrm_dep, threads_dep],
+  link_args: ['-Wl,--wrap=ioctl'])
+test('request-decoder-probe', request_decoder_probe, timeout: 10)
+
 early_export_backing = executable('early-export-backing', 'early-export-backing.c', driver_sources,
   c_args: ['-UNDEBUG'],
   include_directories: [root_inc, include_directories('../src')],
@@ -454,5 +462,16 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
                   'geom-superres', 'geom-end-picture', 'public-render-error',
                   'submit-immediate', 'submit-deferred']
     test('av1-tiles-' + case, av1_tiles, args: [case], timeout: 15)
+  endforeach
+  av1_fgs = executable('av1-fgs', 'av1-fgs.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'])
+  foreach case : ['no-grain-unspecified-display', 'endpicture-nonblocking',
+                  'imported-layout', 'destroy-active-display',
+                  'poll-only-cpu-fallback', 'mode-switch-nonblocking',
+                  'imported-invalid-modifier']
+    test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15)
   endforeach
 endif

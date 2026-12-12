@@ -384,6 +384,12 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		unsigned int iter = 0;
 		struct v4l2r_context *ctx;
 		while (surface && (ctx = v4l2r_handles_next(&drv->contexts, &iter, NULL))) {
+			if (ctx->in_picture &&
+			    (ctx->pic.target == surface ||
+			     ctx->pic.display_target == surface)) {
+				vpp_busy = true;
+				break;
+			}
 			if (ctx->in_picture && ctx->vpp && ctx->vpp->have_params &&
 			    ctx->vpp->src_surface == surface) {
 				vpp_busy = true;
@@ -401,7 +407,8 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		if (image_busy || vpp_busy)
 			return VA_STATUS_ERROR_SURFACE_BUSY;
 		if (surface->ctx && surface->ctx->in_picture &&
-		    surface->ctx->pic.target == surface)
+		    (surface->ctx->pic.target == surface ||
+		     surface->ctx->pic.display_target == surface))
 			return VA_STATUS_ERROR_SURFACE_BUSY;
 	}
 
@@ -418,6 +425,8 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		 * detached from the surface and returned to the free pool
 		 * for reuse by later decodes. */
 		v4l2r_surface_ready(surface);
+		if (surface->ctx && surface->ctx->fgs)
+			v4l2r_fgs_drain_surface(surface->ctx, surface);
 		if (surface->ctx && surface->capture_index >= 0)
 			v4l2r_context_release_capture(surface->ctx,
 						      surface->capture_index);
@@ -460,7 +469,8 @@ VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 
 	/* A frame held back for reordering reports rendering until submitted. */
 	if (surface->ctx && surface->ctx->in_picture &&
-	    surface->ctx->pic.target == surface) {
+	    (surface->ctx->pic.target == surface ||
+	     surface->ctx->pic.display_target == surface)) {
 		*status = VASurfaceRendering;
 		return VA_STATUS_SUCCESS;
 	}
@@ -468,14 +478,18 @@ VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 	if (flush_status != VA_STATUS_SUCCESS)
 		return flush_status;
 
-	if (surface->ctx && surface->capture_index >= 0 &&
-	    surface->status == VASurfaceRendering)
+	if (surface->ctx &&
+	    ((surface->capture_index >= 0 && surface->status == VASurfaceRendering) ||
+	     surface->fgs_pending))
 		v4l2r_reap_capture(surface->ctx);
+	if (surface->ctx && surface->fgs_pending)
+		v4l2r_fgs_reap(surface->ctx);
 
 	*status = surface->status;
 
-	/* Decoded but not yet run through the format converter. */
-	if (*status == VASurfaceReady && surface->convert_pending)
+	/* Decoded but not yet run through the format converter or FGS. */
+	if (*status == VASurfaceReady &&
+	    (surface->convert_pending || surface->fgs_pending))
 		*status = VASurfaceRendering;
 
 	return VA_STATUS_SUCCESS;
@@ -620,12 +634,19 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
 	/* BeginPicture reserves the target before there is a queued request to
 	 * wait on. Reading/exporting it now would expose old or partial pixels. */
 	if (surface->ctx && surface->ctx->in_picture &&
-	    surface->ctx->pic.target == surface)
+	    (surface->ctx->pic.target == surface ||
+	     surface->ctx->pic.display_target == surface))
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 
 	status = v4l2r_flush_surface(surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
+
+	if (surface->fgs_pending) {
+		status = v4l2r_fgs_wait(surface);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
 
 	if (!surface->ctx || surface->capture_index < 0)
 		return surface->decode_status;
@@ -1878,6 +1899,107 @@ VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 
+	return VA_STATUS_SUCCESS;
+}
+
+VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
+					    struct v4l2r_surface *surface,
+					    uint32_t pixelformat,
+					    uint32_t width, uint32_t height,
+					    uint32_t min_pitch,
+					    uint32_t min_size)
+{
+	struct v4l2r_surface_backing *backing;
+	struct v4l2_format fmt = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
+	struct v4l2_requestbuffers reqbufs = {
+		.count = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_MMAP,
+	};
+	struct v4l2_exportbuffer expbuf = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.index = 0,
+		.plane = 0,
+		.flags = O_RDWR | O_CLOEXEC,
+	};
+	int fd;
+
+	if (surface->backing) {
+		struct v4l2r_surface_backing *b = surface->backing;
+		bool layout_ok = true;
+
+		if (b->imported) {
+			uint64_t expected_uv_off = (uint64_t)b->pitch * height;
+
+			layout_ok = v4l2r_modifier_is_linear(b->drm_modifier) &&
+				    (b->plane_obj[0] == 0 && b->plane_obj[1] == 0) &&
+				    (b->plane_offset[0] == 0) &&
+				    (b->plane_pitch[0] == b->pitch) &&
+				    (b->plane_pitch[1] == b->pitch) &&
+				    (b->plane_offset[1] == expected_uv_off);
+		}
+
+		if (layout_ok &&
+		    b->pixelformat == pixelformat &&
+		    b->width == width && b->height == height &&
+		    b->nb_planes == 1 &&
+		    (!min_pitch || b->pitch == min_pitch) &&
+		    b->plane_size[0] >= min_size)
+			return VA_STATUS_SUCCESS;
+
+		if (b->imported)
+			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+
+		v4l2r_surface_free_backing(surface);
+	}
+
+	if (!v4l2r_converter_available(drv))
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	fd = open(drv->converter.video_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	fmt.fmt.pix_mp.pixelformat = pixelformat;
+	fmt.fmt.pix_mp.width = width;
+	fmt.fmt.pix_mp.height = height;
+	fmt.fmt.pix_mp.num_planes = 1;
+	if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0 ||
+	    fmt.fmt.pix_mp.pixelformat != pixelformat ||
+	    fmt.fmt.pix_mp.width != width ||
+	    fmt.fmt.pix_mp.height != height ||
+	    fmt.fmt.pix_mp.num_planes != 1 ||
+	    (min_pitch && fmt.fmt.pix_mp.plane_fmt[0].bytesperline != min_pitch) ||
+	    fmt.fmt.pix_mp.plane_fmt[0].sizeimage < min_size) {
+		close(fd);
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+
+	if (ioctl(fd, VIDIOC_REQBUFS, &reqbufs) < 0 || reqbufs.count < 1 ||
+	    ioctl(fd, VIDIOC_EXPBUF, &expbuf) < 0) {
+		close(fd);
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	}
+	close(fd);
+
+	backing = calloc(1, sizeof(*backing));
+	if (!backing) {
+		close(expbuf.fd);
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	}
+	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+		backing->dmabuf_fd[i] = -1;
+
+	backing->pixelformat = pixelformat;
+	backing->width = width;
+	backing->height = height;
+	backing->pitch = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	backing->nb_planes = 1;
+	backing->plane_size[0] = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+	backing->dmabuf_fd[0] = expbuf.fd;
+	backing->imported = false;
+
+	surface->backing = backing;
 	return VA_STATUS_SUCCESS;
 }
 

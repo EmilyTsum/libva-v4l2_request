@@ -30,8 +30,11 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <linux/media.h>
 #include <linux/videodev2.h>
+#include <linux/v4l2-controls.h>
 
+#include <drm_fourcc.h>
 #include "v4l2_request.h"
 
 #define V4L2R_CONVERT_TIMEOUT_MS 2000
@@ -988,3 +991,1196 @@ done:
 
 	return status;
 }
+
+/* --- AV1 Film Grain Synthesis (M2M scaler + Request API, deferred async) --- */
+
+#define V4L2R_FGS_PENDING_MAX 32
+
+struct v4l2r_fgs_pending {
+	bool active;
+	struct v4l2r_surface *src;
+	int src_capture_index;
+	struct v4l2r_surface *dst;
+#if HAVE_V4L2_CTRL_AV1
+	struct v4l2_ctrl_av1_film_grain fg;
+#endif
+	bool apply_grain;
+};
+
+struct v4l2r_fgs {
+	int video_fd;
+	int media_fd;
+	int request_fds[V4L2R_FGS_SLOTS];
+	struct v4l2_format output_format;
+	struct v4l2_format capture_format;
+	unsigned int nb_slots;
+	unsigned int next_slot;
+	uint32_t busy;
+	struct {
+		int src_capture_index;
+		struct v4l2r_surface *dst;
+	} jobs[V4L2R_FGS_SLOTS];
+	struct v4l2r_fgs_pending pending[V4L2R_FGS_PENDING_MAX];
+	bool configured;
+	bool use_requests;
+};
+
+static void fgs_clear_inflight_locked(struct v4l2r_fgs *fgs, bool mark_failed)
+{
+	for (unsigned int i = 0; i < V4L2R_FGS_SLOTS; i++) {
+		if (fgs->jobs[i].dst) {
+			if (mark_failed &&
+			    fgs->jobs[i].dst->decode_status == VA_STATUS_SUCCESS)
+				fgs->jobs[i].dst->decode_status =
+					VA_STATUS_ERROR_OPERATION_FAILED;
+			fgs->jobs[i].dst->status = VASurfaceReady;
+			fgs->jobs[i].dst->fgs_pending = false;
+			fgs->jobs[i].dst = NULL;
+		}
+		fgs->jobs[i].src_capture_index = -1;
+	}
+	fgs->busy = 0;
+	fgs->next_slot = 0;
+}
+
+static void fgs_teardown_locked(struct v4l2r_fgs *fgs, bool mark_failed)
+{
+	if (!fgs)
+		return;
+
+	if (fgs->configured && fgs->video_fd >= 0) {
+		enum v4l2_buf_type type;
+		struct v4l2_requestbuffers reqbufs = {
+			.count = 0,
+			.memory = V4L2_MEMORY_DMABUF,
+		};
+
+		type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_STREAMOFF, &type);
+		type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_STREAMOFF, &type);
+
+		reqbufs.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs);
+		reqbufs.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs);
+	}
+
+	fgs_clear_inflight_locked(fgs, mark_failed);
+
+	for (unsigned int i = 0; i < V4L2R_FGS_SLOTS; i++) {
+		if (fgs->request_fds[i] >= 0) {
+			close(fgs->request_fds[i]);
+			fgs->request_fds[i] = -1;
+		}
+	}
+	if (fgs->media_fd >= 0)
+		close(fgs->media_fd);
+	if (fgs->video_fd >= 0)
+		close(fgs->video_fd);
+
+	fgs->video_fd = -1;
+	fgs->media_fd = -1;
+	fgs->nb_slots = 0;
+	fgs->configured = false;
+	fgs->use_requests = false;
+}
+
+static int fgs_reap_one_locked(struct v4l2r_fgs *fgs, bool blocking)
+{
+	struct v4l2_plane planes[VIDEO_MAX_PLANES];
+	struct v4l2_buffer cap_buf, out_buf;
+	uint64_t deadline;
+	unsigned int slot;
+
+	if (!fgs || !fgs->busy)
+		return 0;
+
+	memset(planes, 0, sizeof(planes));
+	cap_buf = (struct v4l2_buffer) {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+
+	if (!blocking) {
+		if (ioctl(fgs->video_fd, VIDIOC_DQBUF, &cap_buf) < 0)
+			return (errno == EAGAIN || errno == EINTR) ? 0 : -errno;
+		deadline = v4l2r_now_ns() +
+			   (uint64_t)V4L2R_CONVERT_TIMEOUT_MS * 1000000;
+	} else {
+		deadline = v4l2r_now_ns() +
+			   (uint64_t)V4L2R_CONVERT_TIMEOUT_MS * 1000000;
+		int ret = dequeue_until(fgs->video_fd, &cap_buf, deadline, true);
+		if (ret < 0)
+			return ret;
+	}
+
+	slot = cap_buf.index;
+
+	memset(planes, 0, sizeof(planes));
+	out_buf = (struct v4l2_buffer) {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+	int out_ret = dequeue_until(fgs->video_fd, &out_buf, deadline, true);
+
+	if (slot < V4L2R_FGS_SLOTS) {
+		if (fgs->use_requests && fgs->request_fds[slot] >= 0) {
+			v4l2r_poll_until(fgs->request_fds[slot], POLLPRI,
+					 deadline);
+			if (ioctl(fgs->request_fds[slot],
+				  MEDIA_REQUEST_IOC_REINIT) < 0) {
+				close(fgs->request_fds[slot]);
+				fgs->request_fds[slot] = -1;
+				(void)ioctl(fgs->media_fd,
+					    MEDIA_IOC_REQUEST_ALLOC,
+					    &fgs->request_fds[slot]);
+			}
+		}
+		if (fgs->jobs[slot].dst) {
+			if (out_ret < 0 ||
+			    (cap_buf.flags & V4L2_BUF_FLAG_ERROR) ||
+			    (out_buf.flags & V4L2_BUF_FLAG_ERROR))
+				fgs->jobs[slot].dst->decode_status =
+					VA_STATUS_ERROR_OPERATION_FAILED;
+			fgs->jobs[slot].dst->status = VASurfaceReady;
+			fgs->jobs[slot].dst->fgs_pending = false;
+			fgs->jobs[slot].dst = NULL;
+		}
+		fgs->jobs[slot].src_capture_index = -1;
+		fgs->busy &= ~(1u << slot);
+	}
+
+	if (out_ret < 0)
+		return out_ret;
+	if (slot >= fgs->nb_slots || (cap_buf.flags & V4L2_BUF_FLAG_ERROR) ||
+	    (out_buf.flags & V4L2_BUF_FLAG_ERROR))
+		return -EIO;
+	return 1;
+}
+
+static bool fgs_dst_in_flight_locked(const struct v4l2r_fgs *fgs,
+				     const struct v4l2r_surface *dst)
+{
+	for (unsigned int i = 0; i < V4L2R_FGS_SLOTS; i++) {
+		if ((fgs->busy & (1u << i)) && fgs->jobs[i].dst == dst)
+			return true;
+	}
+	return false;
+}
+
+static bool fgs_index_in_flight_locked(const struct v4l2r_fgs *fgs,
+				       int capture_index)
+{
+	if (capture_index < 0)
+		return false;
+	for (unsigned int i = 0; i < V4L2R_FGS_SLOTS; i++) {
+		if ((fgs->busy & (1u << i)) &&
+		    fgs->jobs[i].src_capture_index == capture_index)
+			return true;
+	}
+	return false;
+}
+
+static VAStatus fgs_drain_inflight_all_locked(struct v4l2r_fgs *fgs)
+{
+	while (fgs && fgs->busy) {
+		int ret = fgs_reap_one_locked(fgs, true);
+		if (ret < 0) {
+			fgs_teardown_locked(fgs, true);
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+	}
+	return VA_STATUS_SUCCESS;
+}
+
+static VAStatus fgs_drain_inflight_index_locked(struct v4l2r_fgs *fgs,
+						int capture_index)
+{
+	while (fgs && fgs_index_in_flight_locked(fgs, capture_index)) {
+		int ret = fgs_reap_one_locked(fgs, true);
+		if (ret < 0) {
+			fgs_teardown_locked(fgs, true);
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+	}
+	return VA_STATUS_SUCCESS;
+}
+
+void v4l2r_fgs_fail_locked(struct v4l2r_context *ctx)
+{
+	struct v4l2r_fgs *fgs = ctx ? ctx->fgs : NULL;
+
+	if (!fgs)
+		return;
+
+	for (unsigned int i = 0; i < V4L2R_FGS_PENDING_MAX; i++) {
+		if (fgs->pending[i].active) {
+			struct v4l2r_surface *dst = fgs->pending[i].dst;
+
+			if (dst) {
+				if (dst->decode_status == VA_STATUS_SUCCESS)
+					dst->decode_status =
+						VA_STATUS_ERROR_OPERATION_FAILED;
+				dst->status = VASurfaceReady;
+				dst->fgs_pending = false;
+			}
+			fgs->pending[i].active = false;
+			fgs->pending[i].src = NULL;
+			fgs->pending[i].dst = NULL;
+			fgs->pending[i].src_capture_index = -1;
+		}
+	}
+	fgs_clear_inflight_locked(fgs, true);
+}
+
+void v4l2r_fgs_destroy(struct v4l2r_context *ctx)
+{
+	if (!ctx->fgs)
+		return;
+
+	pthread_mutex_lock(&ctx->mutex);
+	v4l2r_fgs_fail_locked(ctx);
+	fgs_teardown_locked(ctx->fgs, true);
+	free(ctx->fgs);
+	ctx->fgs = NULL;
+	pthread_mutex_unlock(&ctx->mutex);
+}
+
+#if HAVE_V4L2_CTRL_AV1
+static VAStatus fgs_configure_locked(struct v4l2r_context *ctx,
+				     struct v4l2r_fgs *fgs,
+				     const struct v4l2r_frame_view *src,
+				     uint32_t dst_pixfmt,
+				     bool use_requests,
+				     bool allow_blocking)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2_requestbuffers reqbufs;
+	enum v4l2_buf_type type;
+	unsigned int out_count, cap_count;
+
+	if (fgs->configured &&
+	    fgs->use_requests == use_requests &&
+	    fgs->output_format.fmt.pix_mp.pixelformat == src->pixelformat &&
+	    fgs->output_format.fmt.pix_mp.width == src->width &&
+	    fgs->output_format.fmt.pix_mp.height == src->height &&
+	    fgs->capture_format.fmt.pix_mp.pixelformat == dst_pixfmt &&
+	    fgs->capture_format.fmt.pix_mp.width == src->width &&
+	    fgs->capture_format.fmt.pix_mp.height == src->height)
+		return VA_STATUS_SUCCESS;
+
+	if (fgs->busy) {
+		while (fgs->busy) {
+			int ret = fgs_reap_one_locked(fgs, false);
+			if (ret < 0) {
+				fgs_teardown_locked(fgs, true);
+				break;
+			}
+			if (ret == 0)
+				break;
+		}
+		if (fgs->busy) {
+			if (!allow_blocking)
+				return VA_STATUS_ERROR_SURFACE_BUSY;
+			(void)fgs_drain_inflight_all_locked(fgs);
+		}
+	}
+	fgs_teardown_locked(fgs, false);
+
+	fgs->video_fd = open(drv->converter.video_path,
+			     O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (fgs->video_fd < 0)
+		goto fail;
+
+	if (use_requests) {
+		fgs->media_fd = open(drv->converter.media_path,
+				     O_RDWR | O_CLOEXEC);
+		if (fgs->media_fd < 0)
+			goto fail;
+	}
+
+	fgs->output_format = (struct v4l2_format) {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+	};
+	fgs->output_format.fmt.pix_mp.pixelformat = src->pixelformat;
+	fgs->output_format.fmt.pix_mp.width = src->width;
+	fgs->output_format.fmt.pix_mp.height = src->height;
+	fgs->output_format.fmt.pix_mp.num_planes = 1;
+	if (ioctl(fgs->video_fd, VIDIOC_S_FMT, &fgs->output_format) < 0)
+		goto fail;
+
+	if (fgs->output_format.fmt.pix_mp.pixelformat != src->pixelformat ||
+	    fgs->output_format.fmt.pix_mp.width != src->width ||
+	    fgs->output_format.fmt.pix_mp.height != src->height ||
+	    fgs->output_format.fmt.pix_mp.num_planes != 1 ||
+	    src->plane_size[0] < fgs->output_format.fmt.pix_mp.plane_fmt[0].sizeimage)
+		goto fail;
+
+	if (!src->info->interchange) {
+		if (fgs->output_format.fmt.pix_mp.plane_fmt[0].bytesperline != src->pitch)
+			goto fail;
+		if (src->has_layout) {
+			uint64_t expected_uv_off = (uint64_t)src->pitch * src->height;
+
+			if (!v4l2r_modifier_is_linear(src->drm_modifier) ||
+			    src->plane_obj[0] != 0 || src->plane_obj[1] != 0 ||
+			    src->plane_offset[0] != 0 ||
+			    src->plane_pitch[0] != src->pitch ||
+			    src->plane_pitch[1] != src->pitch ||
+			    src->plane_offset[1] != expected_uv_off)
+				goto fail;
+		}
+	}
+
+	fgs->capture_format = (struct v4l2_format) {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+	};
+	fgs->capture_format.fmt.pix_mp.pixelformat = dst_pixfmt;
+	fgs->capture_format.fmt.pix_mp.width = src->width;
+	fgs->capture_format.fmt.pix_mp.height = src->height;
+	fgs->capture_format.fmt.pix_mp.num_planes = 1;
+	if (ioctl(fgs->video_fd, VIDIOC_S_FMT, &fgs->capture_format) < 0)
+		goto fail;
+
+	if (fgs->capture_format.fmt.pix_mp.pixelformat != dst_pixfmt ||
+	    fgs->capture_format.fmt.pix_mp.width != src->width ||
+	    fgs->capture_format.fmt.pix_mp.height != src->height ||
+	    fgs->capture_format.fmt.pix_mp.num_planes != 1)
+		goto fail;
+
+	reqbufs = (struct v4l2_requestbuffers) {
+		.count = V4L2R_FGS_SLOTS,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+	};
+	if (ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs) < 0 ||
+	    reqbufs.count < 1)
+		goto fail;
+	out_count = reqbufs.count;
+
+	reqbufs = (struct v4l2_requestbuffers) {
+		.count = V4L2R_FGS_SLOTS,
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+	};
+	if (ioctl(fgs->video_fd, VIDIOC_REQBUFS, &reqbufs) < 0 ||
+	    reqbufs.count < 1)
+		goto fail;
+	cap_count = reqbufs.count;
+
+	fgs->nb_slots = out_count < cap_count ? out_count : cap_count;
+	if (fgs->nb_slots > V4L2R_FGS_SLOTS)
+		fgs->nb_slots = V4L2R_FGS_SLOTS;
+
+	if (use_requests) {
+		for (unsigned int i = 0; i < fgs->nb_slots; i++) {
+			if (ioctl(fgs->media_fd, MEDIA_IOC_REQUEST_ALLOC,
+				  &fgs->request_fds[i]) < 0 ||
+			    fgs->request_fds[i] < 0)
+				goto fail;
+		}
+	}
+
+	type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	if (ioctl(fgs->video_fd, VIDIOC_STREAMON, &type) < 0)
+		goto fail;
+	type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	if (ioctl(fgs->video_fd, VIDIOC_STREAMON, &type) < 0)
+		goto fail;
+
+	fgs->configured = true;
+	fgs->use_requests = use_requests;
+	return VA_STATUS_SUCCESS;
+
+fail:
+	fgs_teardown_locked(fgs, false);
+	return VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
+static VAStatus fgs_submit_m2m_locked(struct v4l2r_context *ctx,
+				      struct v4l2r_fgs *fgs,
+				      const struct v4l2r_frame_view *src,
+				      int src_capture_index,
+				      struct v4l2r_surface *dst,
+				      const struct v4l2_ctrl_av1_film_grain *fg,
+				      bool use_requests,
+				      bool allow_blocking)
+{
+	struct v4l2_plane planes[VIDEO_MAX_PLANES];
+	struct v4l2_buffer buffer;
+	uint32_t dst_bpl = fgs->capture_format.fmt.pix_mp.plane_fmt[0].bytesperline;
+	uint32_t dst_size = fgs->capture_format.fmt.pix_mp.plane_fmt[0].sizeimage;
+	uint32_t dst_pixfmt = fgs->capture_format.fmt.pix_mp.pixelformat;
+	unsigned int slot;
+	VAStatus status;
+
+	/* Reap any already-finished slots without blocking. */
+	while (fgs->busy) {
+		int r = fgs_reap_one_locked(fgs, false);
+		if (r < 0)
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		if (r == 0)
+			break;
+	}
+
+	/* Ensure dst itself does not still have an in-flight FGS write. */
+	while (fgs_dst_in_flight_locked(fgs, dst)) {
+		if (!allow_blocking)
+			return VA_STATUS_ERROR_SURFACE_BUSY;
+		if (fgs_reap_one_locked(fgs, true) < 0)
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+
+	slot = fgs->next_slot;
+	if (fgs->busy & (1u << slot)) {
+		if (!allow_blocking) {
+			bool found = false;
+
+			for (unsigned int i = 0; i < fgs->nb_slots; i++) {
+				if (!(fgs->busy & (1u << i))) {
+					slot = i;
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				return VA_STATUS_ERROR_SURFACE_BUSY;
+		} else {
+			while (fgs->busy & (1u << slot)) {
+				if (fgs_reap_one_locked(fgs, true) < 0)
+					return VA_STATUS_ERROR_OPERATION_FAILED;
+			}
+		}
+	}
+
+	status = v4l2r_surface_alloc_scaler_backing(ctx->drv, dst, dst_pixfmt,
+						    src->width, src->height,
+						    dst_bpl, dst_size);
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
+	if (use_requests) {
+		struct v4l2_ctrl_av1_film_grain zero_fg = {0};
+		const struct v4l2_ctrl_av1_film_grain *cfg = fg ? fg : &zero_fg;
+		struct v4l2_ext_control ctrl = {
+			.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+			.ptr = (void *)cfg,
+			.size = sizeof(*cfg),
+		};
+		struct v4l2_ext_controls ctrls = {
+			.which = V4L2_CTRL_WHICH_REQUEST_VAL,
+			.request_fd = fgs->request_fds[slot],
+			.count = 1,
+			.controls = &ctrl,
+		};
+
+		if (fgs->request_fds[slot] < 0) {
+			if (ioctl(fgs->media_fd, MEDIA_IOC_REQUEST_ALLOC,
+				  &fgs->request_fds[slot]) < 0 ||
+			    fgs->request_fds[slot] < 0)
+				return VA_STATUS_ERROR_OPERATION_FAILED;
+			ctrls.request_fd = fgs->request_fds[slot];
+		}
+
+		if (ioctl(fgs->video_fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0) {
+			v4l2r_trace("AV1 FGS: S_EXT_CTRLS failed: %s\n",
+				    strerror(errno));
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+	}
+
+	memset(planes, 0, sizeof(planes));
+	planes[0].m.fd = src->dmabuf_fd[0];
+	planes[0].length = src->plane_size[0];
+	planes[0].bytesused =
+		fgs->output_format.fmt.pix_mp.plane_fmt[0].sizeimage;
+	buffer = (struct v4l2_buffer) {
+		.index = slot,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+	if (use_requests) {
+		buffer.flags = V4L2_BUF_FLAG_REQUEST_FD;
+		buffer.request_fd = fgs->request_fds[slot];
+	}
+	if (ioctl(fgs->video_fd, VIDIOC_QBUF, &buffer) < 0) {
+		v4l2r_trace("AV1 FGS: QBUF(OUT slot=%u req=%d) failed: %s\n",
+			    slot, use_requests, strerror(errno));
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+
+	memset(planes, 0, sizeof(planes));
+	planes[0].m.fd = dst->backing->dmabuf_fd[0];
+	planes[0].length = dst->backing->plane_size[0];
+	buffer = (struct v4l2_buffer) {
+		.index = slot,
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.length = 1,
+		.m.planes = planes,
+	};
+	if (ioctl(fgs->video_fd, VIDIOC_QBUF, &buffer) < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	if (use_requests) {
+		if (ioctl(fgs->request_fds[slot], MEDIA_REQUEST_IOC_QUEUE) < 0) {
+			v4l2r_trace("AV1 FGS: MEDIA_REQUEST_IOC_QUEUE failed: %s\n",
+				    strerror(errno));
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+	}
+
+	fgs->jobs[slot].src_capture_index = src_capture_index;
+	fgs->jobs[slot].dst = dst;
+	fgs->busy |= (1u << slot);
+	fgs->next_slot = (slot + 1) % fgs->nb_slots;
+	dst->fgs_pending = true;
+
+	return VA_STATUS_SUCCESS;
+}
+
+struct fgs_linear_planes {
+	uint8_t *y;
+	uint8_t *uv;
+	uint32_t y_pitch;
+	uint32_t uv_pitch;
+};
+
+static bool fgs_resolve_linear_planes(const struct v4l2r_frame_view *view,
+				      size_t y_row_bytes, size_t uv_row_bytes,
+				      uint32_t height, uint32_t uv_height,
+				      struct fgs_linear_planes *out)
+{
+	unsigned int y_obj = 0, uv_obj = 0;
+	uint64_t y_off = 0, uv_off;
+	uint32_t y_pitch, uv_pitch;
+	uint64_t y_end, uv_end;
+
+	if (!view->info || view->info->interchange)
+		return false;
+	if (view->has_layout && !v4l2r_modifier_is_linear(view->drm_modifier))
+		return false;
+
+	if (view->has_layout) {
+		y_obj = view->plane_obj[0];
+		uv_obj = view->plane_obj[1];
+		y_off = view->plane_offset[0];
+		uv_off = view->plane_offset[1];
+		y_pitch = view->plane_pitch[0];
+		uv_pitch = view->plane_pitch[1];
+	} else {
+		y_pitch = view->pitch;
+		uv_pitch = view->pitch;
+		uv_off = (uint64_t)y_pitch * view->height;
+	}
+
+	if (y_obj >= view->nb_planes || uv_obj >= view->nb_planes)
+		return false;
+	if (!view->map[y_obj] || !view->map[uv_obj])
+		return false;
+	if (y_pitch < y_row_bytes || uv_pitch < uv_row_bytes)
+		return false;
+
+	y_end = y_off + (height ? (uint64_t)(height - 1) * y_pitch + y_row_bytes : 0);
+	uv_end = uv_off + (uv_height ? (uint64_t)(uv_height - 1) * uv_pitch + uv_row_bytes : 0);
+	if (y_end < y_off || y_end > view->plane_size[y_obj])
+		return false;
+	if (uv_end < uv_off || uv_end > view->plane_size[uv_obj])
+		return false;
+
+	out->y = (uint8_t *)view->map[y_obj] + y_off;
+	out->uv = (uint8_t *)view->map[uv_obj] + uv_off;
+	out->y_pitch = y_pitch;
+	out->uv_pitch = uv_pitch;
+	return true;
+}
+
+static VAStatus fgs_cpu_fallback_copy(struct v4l2r_context *ctx,
+				      struct v4l2r_surface *src,
+				      struct v4l2r_surface *dst)
+{
+	struct v4l2r_frame_view src_view, dst_view;
+	struct fgs_linear_planes sp, dp;
+	size_t y_row_bytes, uv_row_bytes;
+	uint32_t width, height, uv_height;
+	VAStatus status;
+
+	if (src->capture_index >= 0)
+		status = v4l2r_surface_capture_view(src, true, &src_view);
+	else
+		status = v4l2r_surface_view(ctx->drv, src, true, &src_view);
+	if (status != VA_STATUS_SUCCESS)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	status = v4l2r_surface_view(ctx->drv, dst, true, &dst_view);
+	if (status != VA_STATUS_SUCCESS)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	if (src_view.pixelformat != dst_view.pixelformat ||
+	    src_view.width != dst_view.width ||
+	    src_view.height != dst_view.height)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+
+	width = src_view.width;
+	height = src_view.height;
+	uv_height = (height + 1) / 2;
+
+	if (src_view.pixelformat == V4L2_PIX_FMT_NV12) {
+		y_row_bytes = width;
+		uv_row_bytes = ((size_t)width + 1) & ~(size_t)1;
+	}
+#if HAVE_V4L2_PIX_FMT_P010
+	else if (src_view.pixelformat == V4L2_PIX_FMT_P010) {
+		y_row_bytes = (size_t)width * 2;
+		uv_row_bytes = (((size_t)width + 1) & ~(size_t)1) * 2;
+	}
+#endif
+	else {
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+	}
+
+	if (!fgs_resolve_linear_planes(&src_view, y_row_bytes, uv_row_bytes,
+				       height, uv_height, &sp) ||
+	    !fgs_resolve_linear_planes(&dst_view, y_row_bytes, uv_row_bytes,
+				       height, uv_height, &dp))
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+
+	for (uint32_t y = 0; y < height; y++)
+		memcpy(dp.y + (size_t)y * dp.y_pitch,
+		       sp.y + (size_t)y * sp.y_pitch, y_row_bytes);
+	for (uint32_t y = 0; y < uv_height; y++)
+		memcpy(dp.uv + (size_t)y * dp.uv_pitch,
+		       sp.uv + (size_t)y * sp.uv_pitch, uv_row_bytes);
+
+	return VA_STATUS_SUCCESS;
+}
+
+/* Execute a pending FGS job whose source decode has already completed.
+ * Caller holds ctx->mutex. When allow_blocking is false, returns
+ * VA_STATUS_ERROR_SURFACE_BUSY without clearing p->active if hardware
+ * submission or reconfiguration would wait. When allow_cpu_fallback is
+ * false, defers CPU fallback copy as well. */
+static VAStatus fgs_execute_pending_locked(struct v4l2r_context *ctx,
+					   struct v4l2r_fgs *fgs,
+					   struct v4l2r_fgs_pending *p,
+					   bool allow_blocking,
+					   bool allow_cpu_fallback)
+{
+	struct v4l2r_surface *src = p->src;
+	struct v4l2r_surface *dst = p->dst;
+	struct v4l2r_frame_view src_view;
+	uint32_t dst_pixfmt;
+	int src_capture_index = p->src_capture_index;
+	bool dst_layout_mismatch = false;
+	VAStatus status;
+
+	if (!src || !dst) {
+		p->active = false;
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	}
+
+	if (src->decode_status != VA_STATUS_SUCCESS) {
+		dst->decode_status = src->decode_status;
+		dst->status = VASurfaceReady;
+		dst->fgs_pending = false;
+		p->active = false;
+		return src->decode_status;
+	}
+
+	if (src->ctx == ctx && src->capture_index >= 0) {
+		src_capture_index = src->capture_index;
+		status = v4l2r_surface_capture_view(src, false, &src_view);
+	} else {
+		src_capture_index = -1;
+		status = v4l2r_surface_view(ctx->drv, src, false, &src_view);
+	}
+	if (status != VA_STATUS_SUCCESS) {
+		dst->decode_status = status;
+		dst->status = VASurfaceReady;
+		dst->fgs_pending = false;
+		p->active = false;
+		return status;
+	}
+
+	/* If dst was previously bound to a decoder CAPTURE buffer, detach it
+	 * so v4l2r_surface_view() presents the FGS backing instead. */
+	if (dst->ctx == ctx && dst->capture_index >= 0) {
+		if (fgs_index_in_flight_locked(fgs, dst->capture_index)) {
+			if (!allow_blocking)
+				return VA_STATUS_ERROR_SURFACE_BUSY;
+			status = fgs_drain_inflight_index_locked(fgs,
+								 dst->capture_index);
+			if (status != VA_STATUS_SUCCESS) {
+				dst->decode_status = status;
+				dst->status = VASurfaceReady;
+				dst->fgs_pending = false;
+				p->active = false;
+				return status;
+			}
+		}
+		v4l2r_context_release_capture(ctx, dst->capture_index);
+	}
+
+	dst_pixfmt = V4L2_PIX_FMT_NV12;
+#if HAVE_V4L2_PIX_FMT_P010
+	if (src_view.pixelformat == V4L2_PIX_FMT_APPLE_AX03 ||
+	    src_view.pixelformat == V4L2_PIX_FMT_P010)
+		dst_pixfmt = V4L2_PIX_FMT_P010;
+#endif
+
+	/* Primary path: zero-copy async M2M FGS via scaler + Request API. */
+	if ((p->apply_grain || (fgs->configured && fgs->use_requests)) &&
+	    src_view.nb_planes == 1 &&
+	    v4l2r_converter_has_av1_fgs(ctx->drv) &&
+	    v4l2r_converter_supports(ctx->drv, src_view.pixelformat)) {
+		status = fgs_configure_locked(ctx, fgs, &src_view,
+					      dst_pixfmt, true, allow_blocking);
+		if (status == VA_STATUS_SUCCESS)
+			status = fgs_submit_m2m_locked(ctx, fgs, &src_view,
+						       src_capture_index, dst,
+						       p->apply_grain ? &p->fg : NULL,
+						       true, allow_blocking);
+		if (status == VA_STATUS_SUCCESS) {
+			p->active = false;
+			v4l2r_trace("AV1 FGS %.4s -> %.4s %ux%u via %s + %s (grain=%d seed=%u)\n",
+				    (const char *)&src_view.pixelformat,
+				    (const char *)&dst_pixfmt,
+				    src_view.width, src_view.height,
+				    ctx->drv->converter.video_path,
+				    ctx->drv->converter.media_path,
+				    p->apply_grain, p->fg.grain_seed);
+			return VA_STATUS_SUCCESS;
+		}
+		if (!allow_blocking && status == VA_STATUS_ERROR_SURFACE_BUSY)
+			return VA_STATUS_ERROR_SURFACE_BUSY;
+		if (status == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT) {
+			dst_layout_mismatch = true;
+		} else {
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_KERNEL,
+				   "av1-fgs", 0,
+				   "hardware AV1 FGS via %s failed, falling back to clean frame copy",
+				   ctx->drv->converter.video_path);
+			fgs_teardown_locked(fgs, true);
+		}
+	}
+
+	/* Fallback 1: non-FGS M2M clean copy via scaler (handles AX12/AX03). */
+	if (!dst_layout_mismatch && src_view.nb_planes == 1 &&
+	    v4l2r_converter_supports(ctx->drv, src_view.pixelformat)) {
+		status = fgs_configure_locked(ctx, fgs, &src_view,
+					      dst_pixfmt, false, allow_blocking);
+		if (status == VA_STATUS_SUCCESS)
+			status = fgs_submit_m2m_locked(ctx, fgs, &src_view,
+						       src_capture_index, dst,
+						       NULL, false, allow_blocking);
+		if (status == VA_STATUS_SUCCESS) {
+			p->active = false;
+			return VA_STATUS_SUCCESS;
+		}
+		if (!allow_blocking && status == VA_STATUS_ERROR_SURFACE_BUSY)
+			return VA_STATUS_ERROR_SURFACE_BUSY;
+		if (status == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT)
+			dst_layout_mismatch = true;
+		else
+			fgs_teardown_locked(fgs, true);
+	}
+
+	/* Defer CPU fallback out of non-blocking decode dequeue. */
+	if (!allow_cpu_fallback)
+		return VA_STATUS_ERROR_SURFACE_BUSY;
+
+	/* Fallback 2: CPU copy for linear formats honoring pitches and offsets. */
+	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_UNSUPPORTED,
+		   "av1-fgs-fallback", 0,
+		   "AV1 FGS scaler unavailable, attempting linear CPU copy");
+	status = fgs_cpu_fallback_copy(ctx, src, dst);
+	p->active = false;
+	dst->decode_status = status;
+	dst->status = VASurfaceReady;
+	dst->fgs_pending = false;
+	return status;
+}
+
+static struct v4l2r_fgs_pending *
+fgs_find_pending_dst_locked(struct v4l2r_fgs *fgs,
+			    const struct v4l2r_surface *dst)
+{
+	for (unsigned int i = 0; i < V4L2R_FGS_PENDING_MAX; i++) {
+		if (fgs->pending[i].active && fgs->pending[i].dst == dst)
+			return &fgs->pending[i];
+	}
+	return NULL;
+}
+
+VAStatus v4l2r_fgs_schedule(struct v4l2r_context *ctx,
+			    struct v4l2r_surface *src,
+			    struct v4l2r_surface *dst,
+			    const struct v4l2_ctrl_av1_film_grain *fg,
+			    bool apply_grain)
+{
+	struct v4l2r_fgs *fgs;
+	struct v4l2r_fgs_pending *slot = NULL;
+
+	if (!src || !dst)
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+
+	pthread_mutex_lock(&ctx->mutex);
+	if (!ctx->fgs) {
+		ctx->fgs = calloc(1, sizeof(*ctx->fgs));
+		if (ctx->fgs) {
+			ctx->fgs->video_fd = -1;
+			ctx->fgs->media_fd = -1;
+			for (unsigned int i = 0; i < V4L2R_FGS_SLOTS; i++) {
+				ctx->fgs->request_fds[i] = -1;
+				ctx->fgs->jobs[i].src_capture_index = -1;
+			}
+		}
+	}
+	fgs = ctx->fgs;
+	if (!fgs) {
+		pthread_mutex_unlock(&ctx->mutex);
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	}
+
+	/* Reuse an existing pending slot for the same dst, or allocate a free one. */
+	slot = fgs_find_pending_dst_locked(fgs, dst);
+	if (!slot) {
+		for (unsigned int i = 0; i < V4L2R_FGS_PENDING_MAX; i++) {
+			if (!fgs->pending[i].active) {
+				slot = &fgs->pending[i];
+				break;
+			}
+		}
+	}
+	if (!slot) {
+		pthread_mutex_unlock(&ctx->mutex);
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+
+	slot->active = true;
+	slot->src = src;
+	slot->src_capture_index = (src->ctx == ctx) ? src->capture_index : -1;
+	slot->dst = dst;
+	if (fg)
+		slot->fg = *fg;
+	else
+		memset(&slot->fg, 0, sizeof(slot->fg));
+	slot->apply_grain = apply_grain;
+
+	dst->ctx = ctx;
+	dst->status = VASurfaceRendering;
+	dst->decode_status = VA_STATUS_SUCCESS;
+	dst->fgs_pending = true;
+	pthread_mutex_unlock(&ctx->mutex);
+
+	return VA_STATUS_SUCCESS;
+}
+
+static void fgs_reap_nonblocking_locked(struct v4l2r_fgs *fgs)
+{
+	while (fgs && fgs->busy) {
+		int ret = fgs_reap_one_locked(fgs, false);
+		if (ret < 0) {
+			fgs_teardown_locked(fgs, true);
+			break;
+		}
+		if (ret == 0)
+			break;
+	}
+}
+
+static void fgs_pump_pending_locked(struct v4l2r_context *ctx,
+				    bool allow_cpu_fallback)
+{
+	struct v4l2r_fgs *fgs = ctx ? ctx->fgs : NULL;
+
+	if (!fgs)
+		return;
+
+	for (unsigned int i = 0; i < V4L2R_FGS_PENDING_MAX; i++) {
+		struct v4l2r_fgs_pending *p = &fgs->pending[i];
+
+		if (!p->active)
+			continue;
+		if (p->src_capture_index >= 0 &&
+		    (ctx->queued_capture & (UINT64_C(1) << p->src_capture_index)))
+			continue;
+		if (p->dst && p->dst->ctx == ctx && p->dst->capture_index >= 0 &&
+		    (ctx->queued_capture & (UINT64_C(1) << p->dst->capture_index)))
+			continue;
+		(void)fgs_execute_pending_locked(ctx, fgs, p, false,
+						 allow_cpu_fallback);
+	}
+}
+
+void v4l2r_fgs_kick_locked(struct v4l2r_context *ctx, int capture_index)
+{
+	struct v4l2r_fgs *fgs = ctx ? ctx->fgs : NULL;
+
+	if (!fgs || capture_index < 0)
+		return;
+
+	fgs_reap_nonblocking_locked(fgs);
+	fgs_pump_pending_locked(ctx, false);
+}
+
+void v4l2r_fgs_reap(struct v4l2r_context *ctx)
+{
+	if (!ctx || !ctx->fgs)
+		return;
+
+	pthread_mutex_lock(&ctx->mutex);
+	fgs_reap_nonblocking_locked(ctx->fgs);
+	fgs_pump_pending_locked(ctx, true);
+	fgs_reap_nonblocking_locked(ctx->fgs);
+	pthread_mutex_unlock(&ctx->mutex);
+}
+
+VAStatus v4l2r_fgs_wait(struct v4l2r_surface *surface)
+{
+	struct v4l2r_context *ctx = surface ? surface->ctx : NULL;
+	VAStatus status = VA_STATUS_SUCCESS;
+
+	if (!surface)
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	if (!ctx || !ctx->fgs) {
+		surface->fgs_pending = false;
+		return surface->decode_status;
+	}
+
+	for (;;) {
+		pthread_mutex_lock(&ctx->mutex);
+		if (!surface->fgs_pending || !ctx->fgs) {
+			status = surface->decode_status;
+			pthread_mutex_unlock(&ctx->mutex);
+			return status;
+		}
+
+		struct v4l2r_fgs *fgs = ctx->fgs;
+		struct v4l2r_fgs_pending *p = fgs_find_pending_dst_locked(fgs, surface);
+
+		if (p) {
+			int src_idx = p->src_capture_index;
+			int dst_idx = (surface->ctx == ctx) ? surface->capture_index : -1;
+
+			if (src_idx >= 0 &&
+			    (ctx->queued_capture & (UINT64_C(1) << src_idx))) {
+				pthread_mutex_unlock(&ctx->mutex);
+				status = v4l2r_sync_capture(ctx, src_idx);
+				if (status != VA_STATUS_SUCCESS) {
+					pthread_mutex_lock(&ctx->mutex);
+					p = ctx->fgs ? fgs_find_pending_dst_locked(ctx->fgs, surface) : NULL;
+					if (p)
+						p->active = false;
+					surface->decode_status = status;
+					surface->status = VASurfaceReady;
+					surface->fgs_pending = false;
+					pthread_mutex_unlock(&ctx->mutex);
+					return status;
+				}
+				continue;
+			}
+			if (dst_idx >= 0 &&
+			    (ctx->queued_capture & (UINT64_C(1) << dst_idx))) {
+				pthread_mutex_unlock(&ctx->mutex);
+				status = v4l2r_sync_capture(ctx, dst_idx);
+				if (status != VA_STATUS_SUCCESS)
+					return status;
+				continue;
+			}
+
+			status = fgs_execute_pending_locked(ctx, fgs, p, true, true);
+			if (!surface->fgs_pending) {
+				status = surface->decode_status;
+				pthread_mutex_unlock(&ctx->mutex);
+				return status;
+			}
+		}
+
+		if (surface->fgs_pending && fgs->busy) {
+			int ret = fgs_reap_one_locked(fgs, true);
+			if (ret < 0) {
+				fgs_teardown_locked(fgs, true);
+				status = VA_STATUS_ERROR_OPERATION_FAILED;
+				pthread_mutex_unlock(&ctx->mutex);
+				return status;
+			}
+			pthread_mutex_unlock(&ctx->mutex);
+			continue;
+		}
+
+		surface->fgs_pending = false;
+		surface->status = VASurfaceReady;
+		status = surface->decode_status;
+		pthread_mutex_unlock(&ctx->mutex);
+		return status;
+	}
+}
+
+static VAStatus fgs_drain_matching(struct v4l2r_context *ctx,
+				   int capture_index,
+				   const struct v4l2r_surface *src_surface)
+{
+	VAStatus status = VA_STATUS_SUCCESS;
+
+	if (!ctx || !ctx->fgs)
+		return VA_STATUS_SUCCESS;
+
+	for (;;) {
+		struct v4l2r_fgs_pending *match = NULL;
+
+		pthread_mutex_lock(&ctx->mutex);
+		if (!ctx->fgs) {
+			pthread_mutex_unlock(&ctx->mutex);
+			return status;
+		}
+
+		for (unsigned int i = 0; i < V4L2R_FGS_PENDING_MAX; i++) {
+			struct v4l2r_fgs_pending *p = &ctx->fgs->pending[i];
+
+			if (!p->active)
+				continue;
+			if ((capture_index >= 0 &&
+			     p->src_capture_index == capture_index) ||
+			    (src_surface && p->src == src_surface)) {
+				match = p;
+				break;
+			}
+		}
+
+		if (!match) {
+			if (capture_index >= 0) {
+				VAStatus ds = fgs_drain_inflight_index_locked(
+					ctx->fgs, capture_index);
+				if (status == VA_STATUS_SUCCESS)
+					status = ds;
+			}
+			pthread_mutex_unlock(&ctx->mutex);
+			return status;
+		}
+
+		int src_idx = match->src_capture_index;
+		struct v4l2r_surface *dst = match->dst;
+		int dst_idx = (dst && dst->ctx == ctx) ? dst->capture_index : -1;
+
+		if (src_idx >= 0 &&
+		    (ctx->queued_capture & (UINT64_C(1) << src_idx))) {
+			pthread_mutex_unlock(&ctx->mutex);
+			VAStatus ss = v4l2r_sync_capture(ctx, src_idx);
+			if (ss != VA_STATUS_SUCCESS) {
+				pthread_mutex_lock(&ctx->mutex);
+				if (ctx->fgs && match->active && match->dst == dst) {
+					match->active = false;
+					if (dst) {
+						dst->decode_status = ss;
+						dst->status = VASurfaceReady;
+						dst->fgs_pending = false;
+					}
+				}
+				pthread_mutex_unlock(&ctx->mutex);
+				if (status == VA_STATUS_SUCCESS)
+					status = ss;
+			}
+			continue;
+		}
+		if (dst_idx >= 0 &&
+		    (ctx->queued_capture & (UINT64_C(1) << dst_idx))) {
+			pthread_mutex_unlock(&ctx->mutex);
+			(void)v4l2r_sync_capture(ctx, dst_idx);
+			continue;
+		}
+
+		(void)fgs_execute_pending_locked(ctx, ctx->fgs, match, true, true);
+		pthread_mutex_unlock(&ctx->mutex);
+	}
+}
+
+VAStatus v4l2r_fgs_drain_index(struct v4l2r_context *ctx, int capture_index)
+{
+	if (!ctx || !ctx->fgs || capture_index < 0)
+		return VA_STATUS_SUCCESS;
+	return fgs_drain_matching(ctx, capture_index, NULL);
+}
+
+VAStatus v4l2r_fgs_drain_surface(struct v4l2r_context *ctx,
+				 struct v4l2r_surface *surface)
+{
+	if (!ctx || !ctx->fgs || !surface)
+		return VA_STATUS_SUCCESS;
+	return fgs_drain_matching(ctx, surface->capture_index, surface);
+}
+
+void v4l2r_fgs_drain_all(struct v4l2r_context *ctx)
+{
+	if (!ctx || !ctx->fgs)
+		return;
+
+	for (;;) {
+		struct v4l2r_fgs_pending *match = NULL;
+
+		pthread_mutex_lock(&ctx->mutex);
+		if (!ctx->fgs) {
+			pthread_mutex_unlock(&ctx->mutex);
+			return;
+		}
+		for (unsigned int i = 0; i < V4L2R_FGS_PENDING_MAX; i++) {
+			if (ctx->fgs->pending[i].active) {
+				match = &ctx->fgs->pending[i];
+				break;
+			}
+		}
+		if (!match) {
+			(void)fgs_drain_inflight_all_locked(ctx->fgs);
+			pthread_mutex_unlock(&ctx->mutex);
+			return;
+		}
+		(void)fgs_execute_pending_locked(ctx, ctx->fgs, match, true, true);
+		pthread_mutex_unlock(&ctx->mutex);
+	}
+}
+#else
+void v4l2r_fgs_kick_locked(struct v4l2r_context *ctx, int capture_index)
+{
+	(void)ctx;
+	(void)capture_index;
+}
+
+void v4l2r_fgs_reap(struct v4l2r_context *ctx)
+{
+	(void)ctx;
+}
+
+VAStatus v4l2r_fgs_wait(struct v4l2r_surface *surface)
+{
+	if (surface)
+		surface->fgs_pending = false;
+	return surface ? surface->decode_status : VA_STATUS_SUCCESS;
+}
+
+VAStatus v4l2r_fgs_drain_index(struct v4l2r_context *ctx, int capture_index)
+{
+	(void)ctx;
+	(void)capture_index;
+	return VA_STATUS_SUCCESS;
+}
+
+VAStatus v4l2r_fgs_drain_surface(struct v4l2r_context *ctx,
+				 struct v4l2r_surface *surface)
+{
+	(void)ctx;
+	(void)surface;
+	return VA_STATUS_SUCCESS;
+}
+
+void v4l2r_fgs_drain_all(struct v4l2r_context *ctx)
+{
+	(void)ctx;
+}
+#endif

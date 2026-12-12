@@ -140,6 +140,21 @@ const struct v4l2r_codec **v4l2r_codec_list(unsigned int *count)
 	return (const struct v4l2r_codec **)codecs;
 }
 
+/* Whether some codec decodes this coded (OUTPUT) pixelformat. */
+static bool codec_takes_pixelformat(uint32_t pixelformat)
+{
+#if HAVE_V4L2R_CODECS
+	for (unsigned int i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+		if (codecs[i]->pixelformat == pixelformat)
+			return true;
+	}
+#else
+	(void)pixelformat;
+#endif
+
+	return false;
+}
+
 const struct v4l2r_codec *v4l2r_codec_for_profile(VAProfile profile)
 {
 	/* Empty when no codec UAPI is available; the guard also keeps GCC from
@@ -460,14 +475,15 @@ bool v4l2r_probe_h264_10bit(int fd, uint32_t output_type)
 	return false;
 }
 
-static bool video_device_is_request_decoder(const char *path,
-					    struct v4l2r_decoder *decoder)
+bool v4l2r_video_device_is_request_decoder(const char *path,
+					   struct v4l2r_decoder *decoder)
 {
 	struct v4l2_capability capability = {0};
 	struct v4l2_create_buffers buffers = {0};
 	struct v4l2_fmtdesc fmtdesc = {0};
 	unsigned int capabilities;
 	uint32_t output_type;
+	bool coded = false;
 	int fd;
 
 	fd = open(path, O_RDWR | O_NONBLOCK);
@@ -513,6 +529,8 @@ static bool video_device_is_request_decoder(const char *path,
 	decoder->hevc_10bit = false;
 	decoder->h264_10bit = false;
 	for (unsigned int i = 0; i < decoder->nb_pixelformats; i++) {
+		if (codec_takes_pixelformat(decoder->pixelformats[i]))
+			coded = true;
 #if HAVE_V4L2_CTRL_HEVC
 		if (decoder->pixelformats[i] == V4L2_PIX_FMT_HEVC_SLICE) {
 			decoder->hevc_10bit =
@@ -526,7 +544,12 @@ static bool video_device_is_request_decoder(const char *path,
 	}
 
 	close(fd);
-	return decoder->nb_pixelformats > 0;
+	/*
+	 * Requests on OUTPUT alone do not make a decoder: a converter can take
+	 * per-frame parameters through requests too (the Apple scaler's AV1
+	 * film grain). A decoder reads a coded format some codec handles.
+	 */
+	return coded;
 
 fail:
 	close(fd);
@@ -570,7 +593,7 @@ static void probe_media_device(struct v4l2r_driver *drv, const char *media_path)
 					video_path, sizeof(video_path)) < 0)
 			continue;
 
-		if (!video_device_is_request_decoder(video_path, decoder))
+		if (!v4l2r_video_device_is_request_decoder(video_path, decoder))
 			continue;
 
 		snprintf(decoder->media_path, sizeof(decoder->media_path),
@@ -628,6 +651,7 @@ video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 	bool nv12_capture = false;
 	bool has_non_va_src = false;
 	bool has_high_depth_src = false;
+	bool raw_yuv_output = false;
 	int fd;
 
 	fd = open(path, O_RDWR | O_NONBLOCK);
@@ -645,6 +669,8 @@ video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 		goto fail;
 
 	snprintf(conv->card, sizeof(conv->card), "%s", capability.card);
+	conv->media_path[0] = '\0';
+	conv->has_av1_film_grain = false;
 
 	/* Collect the source formats the converter reads. */
 	conv->nb_pixelformats = 0;
@@ -666,6 +692,8 @@ video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 			else if (info->bit_depth > 8)
 				has_high_depth_src = true;
 		}
+		if (info && (info->va_fourcc || info->interchange))
+			raw_yuv_output = true;
 
 		fmtdesc.index++;
 	}
@@ -680,10 +708,50 @@ video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 		fmtdesc.index++;
 	}
 
+#if HAVE_V4L2_CTRL_AV1
+	if (nv12_capture && raw_yuv_output) {
+		struct v4l2_query_ext_ctrl qctrl = {
+			.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+		};
+
+		/*
+		 * The film grain travels in requests, allocated on the media
+		 * device that reports the converter's bus_info.
+		 */
+		if (ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
+		    capability.bus_info[0]) {
+			for (int m = 0; m < 64; m++) {
+				char media_path[32];
+				struct media_device_info minfo = {0};
+				int mfd;
+
+				snprintf(media_path, sizeof(media_path),
+					 "/dev/media%d", m);
+				if (access(media_path, F_OK) < 0)
+					continue;
+				mfd = open(media_path, O_RDWR | O_CLOEXEC);
+				if (mfd < 0)
+					continue;
+				if (ioctl(mfd, MEDIA_IOC_DEVICE_INFO, &minfo) == 0 &&
+				    !strcmp(minfo.bus_info,
+					    (const char *)capability.bus_info)) {
+					snprintf(conv->media_path,
+						 sizeof(conv->media_path),
+						 "%s", media_path);
+					conv->has_av1_film_grain = true;
+					close(mfd);
+					break;
+				}
+				close(mfd);
+			}
+		}
+	}
+#endif
+
 	close(fd);
 	if (!nv12_capture)
 		return V4L2R_CONVERTER_NONE;
-	if (has_non_va_src)
+	if (has_non_va_src || conv->has_av1_film_grain)
 		return V4L2R_CONVERTER_PRIMARY;
 	if (has_high_depth_src)
 		return V4L2R_CONVERTER_FALLBACK;
@@ -783,6 +851,13 @@ bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat)
 	}
 
 	return false;
+}
+
+bool v4l2r_converter_has_av1_fgs(struct v4l2r_driver *drv)
+{
+	return v4l2r_converter_available(drv) &&
+	       drv->converter.has_av1_film_grain &&
+	       drv->converter.media_path[0] != '\0';
 }
 
 static bool driver_supports_pixelformat(struct v4l2r_driver *drv,
