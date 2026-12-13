@@ -1072,6 +1072,10 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 	av1_trace_pending(ctx, status);
 	ctx->pic = saved;
 
+	/* A frame without a separate display target still needs the
+	 * clean CAPTURE contents copied to the original linear export. */
+	if (ctx->split_av1 && !display_target && status == VA_STATUS_SUCCESS)
+		display_target = codec->pend_pic.target;
 	if (display_target) {
 		if (status == VA_STATUS_SUCCESS) {
 			status = v4l2r_fgs_schedule(ctx, codec->pend_pic.target,
@@ -1165,6 +1169,7 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 					return VA_STATUS_ERROR_SURFACE_BUSY;
 				if (ref_surface->backing &&
 				    !ref_surface->backing->imported &&
+				    !ref_surface->backing->av1_display &&
 				    ref_surface->capture_index < 0 &&
 				    ctx->streaming &&
 				    ctx->capture_memory == V4L2_MEMORY_DMABUF &&

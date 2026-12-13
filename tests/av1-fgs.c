@@ -1005,10 +1005,43 @@ static void test_rebind_pending_display(void)
 	teardown_ctx();
 }
 
+/* A clean picture after a grain picture has just one VA ID. CAPTURE
+ * remains the reference and the scaler writes the linear display buffer. */
+static void test_split_clean_display(void)
+{
+	setup_ctx(true, true);
+	ctx->split_av1 = true;
+	VASurfaceID id = alloc_bound_surface();
+	struct v4l2r_surface *s = V4L2R_SURFACE(&drv, id);
+	int index = s->capture_index;
+	struct v4l2r_frame_view view;
+
+	assert(v4l2r_surface_alloc_scaler_backing(&drv, s, V4L2_PIX_FMT_NV12,
+		TEST_W, TEST_H, TEST_W, TEST_SIZE) == VA_STATUS_SUCCESS);
+	s->backing->av1_display = true;
+	int fd = s->backing->dmabuf_fd[0];
+	VADecPictureParameterBufferAV1 pic = make_key_pic(id, VA_INVALID_SURFACE, false);
+	assert(v4l2r_BeginPicture(&va, ctx_id, id) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	assert(v4l2r_SyncSurface(&va, id) == VA_STATUS_SUCCESS);
+	assert(scaler_qbuf_cap_calls == 1);
+	assert(s->capture_index == index && ctx->captures[index].surface == s);
+	assert(v4l2r_surface_view(&drv, s, false, &view) == VA_STATUS_SUCCESS);
+	assert(view.dmabuf_fd[0] == fd);
+	assert(ctx->captures[index].dmabuf_fd[0] != fd);
+	assert(v4l2r_surface_alloc_scaler_backing(&drv, s, V4L2_PIX_FMT_NV12,
+		TEST_W, TEST_H, TEST_W, TEST_SIZE + 1) == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+	assert(s->backing->dmabuf_fd[0] == fd);
+	teardown_ctx();
+}
+
 int main(int argc, char **argv)
 {
 	const char *which = argc > 1 ? argv[1] : "all";
 
+	if (!strcmp(which, "all") || !strcmp(which, "split-clean-display"))
+		test_split_clean_display();
 	if (!strcmp(which, "all") || !strcmp(which, "rebind-pending-display"))
 		test_rebind_pending_display();
 	if (strcmp(which, "all") == 0 ||

@@ -323,6 +323,14 @@ same tile grid; otherwise, or when a probe fails, it stays linear. These surface
 cannot be mapped: `vaDeriveImage()` and `vaGetImage()` fail. Use it only with a
 consumer that imports this modifier.
 
+With a film-grain converter, a decoder pool exported early at the size of
+an active AVD AV1 context uses linear display buffers. If the first picture
+has separate reference and display targets and the scaler accepts the
+compressed format, the decoder keeps AX12/AX03 references internally.
+Frames without separate targets then require a clean scaler pass. This costs
+extra storage. An unbound pool has no codec ID, so other decoder pools of
+the same size on the same VA display can also get linear exports.
+
 ### Diagnostics
 
 Driver messages go to standard error as `libva-v4l2request: ...` lines. Set

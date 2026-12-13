@@ -1711,7 +1711,10 @@ static VAStatus fgs_execute_pending_locked(struct v4l2r_context *ctx,
 
 	/* If dst was previously bound to a decoder CAPTURE buffer, detach it
 	 * so v4l2r_surface_view() presents the FGS backing instead. */
-	if (dst->ctx == ctx && dst->capture_index >= 0) {
+	/* A clean split frame has one VA ID but two distinct buffers.
+	 * Its CAPTURE slot remains a live reference after presentation. */
+	if (!(ctx->split_av1 && dst == src) &&
+	    dst->ctx == ctx && dst->capture_index >= 0) {
 		if (fgs_index_in_flight_locked(fgs, dst->capture_index)) {
 			if (!allow_blocking)
 				return VA_STATUS_ERROR_SURFACE_BUSY;
