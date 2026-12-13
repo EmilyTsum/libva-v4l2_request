@@ -983,10 +983,34 @@ static void test_imported_invalid_modifier(void)
 	printf("av1-fgs: imported-invalid-modifier ok\n");
 }
 
+/* The pending job detaches dst while bind waits for its completion. */
+static void test_rebind_pending_display(void)
+{
+	setup_ctx(true, true);
+	ctx->capture_memory = V4L2_MEMORY_DMABUF;
+	VASurfaceID src_id = alloc_bound_surface();
+	VASurfaceID dst_id = alloc_bound_surface();
+	struct v4l2r_surface *src = V4L2R_SURFACE(&drv, src_id);
+	struct v4l2r_surface *dst = V4L2R_SURFACE(&drv, dst_id);
+	int index = dst->capture_index;
+
+	scaler_capture_ready = true;
+	assert(v4l2r_fgs_schedule(ctx, src, dst, NULL, false) == VA_STATUS_SUCCESS);
+	assert(dst->fgs_pending);
+	assert(v4l2r_context_bind_surface(ctx, dst) == VA_STATUS_SUCCESS);
+	assert(!dst->fgs_pending);
+	assert(dst->capture_index == index);
+	assert(ctx->captures[index].surface == dst);
+	assert(ctx->free_count == 0);
+	teardown_ctx();
+}
+
 int main(int argc, char **argv)
 {
 	const char *which = argc > 1 ? argv[1] : "all";
 
+	if (!strcmp(which, "all") || !strcmp(which, "rebind-pending-display"))
+		test_rebind_pending_display();
 	if (strcmp(which, "all") == 0 ||
 	    strcmp(which, "no-grain-unspecified-display") == 0)
 		test_no_grain_unspecified_display();

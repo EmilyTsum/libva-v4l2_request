@@ -471,7 +471,7 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
   foreach case : ['no-grain-unspecified-display', 'endpicture-nonblocking',
                   'imported-layout', 'destroy-active-display',
                   'poll-only-cpu-fallback', 'mode-switch-nonblocking',
-                  'imported-invalid-modifier']
+                  'imported-invalid-modifier', 'rebind-pending-display']
     test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15)
   endforeach
 endif
