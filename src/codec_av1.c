@@ -1088,6 +1088,16 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 		}
 	}
 
+	/* A separate display job only fills the grain destination. The
+	 * client can keep the original reference fd across SyncSurface,
+	 * so queue a clean copy too, without waiting in EndPicture. */
+	struct v4l2r_surface *ref = codec->pend_pic.target;
+	if (ctx->split_av1 && display_target != ref && status == VA_STATUS_SUCCESS) {
+		status = v4l2r_fgs_schedule(ctx, ref, ref, NULL, false);
+		if (status != VA_STATUS_SUCCESS)
+			ref->decode_status = status;
+	}
+
 	return status;
 }
 
