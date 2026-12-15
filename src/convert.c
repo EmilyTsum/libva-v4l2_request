@@ -764,7 +764,13 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 	    vpp->src_width == src->width && vpp->src_height == src->height &&
 	    vpp->src_pitch == src->pitch &&
 	    vpp->dst_width == dst->width && vpp->dst_height == dst->height &&
-	    vpp->dst_pitch == dst->pitch)
+	    vpp->dst_pitch == dst->pitch &&
+	    vpp->applied_rotation == vpp->rotation &&
+	    vpp->applied_mirror == vpp->mirror &&
+	    !memcmp(&vpp->applied_src_region, &vpp->src_region,
+		    sizeof(vpp->src_region)) &&
+	    !memcmp(&vpp->applied_dst_region, &vpp->dst_region,
+		    sizeof(vpp->dst_region)))
 		return VA_STATUS_SUCCESS;
 
 	vpp_teardown(vpp);
@@ -790,6 +796,21 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 	/* The whole destination image must fit the imported dma-buf. */
 	if (vpp->capture_format.fmt.pix_mp.plane_fmt[0].sizeimage >
 	    dst->plane_size[0])
+		goto fail;
+
+	/* VA rotation is clockwise, as is the converter's; VA mirroring is
+	 * applied after the rotation, in output coordinates, matching the
+	 * hardware's combined rotate+mirror addressing. */
+	if (vpp_set_control(vpp->fd, V4L2_CID_ROTATE,
+			    (int32_t)vpp->rotation * 90) < 0 ||
+	    vpp_set_control(vpp->fd, V4L2_CID_HFLIP,
+			    !!(vpp->mirror & VA_MIRROR_HORIZONTAL)) < 0 ||
+	    vpp_set_control(vpp->fd, V4L2_CID_VFLIP,
+			    !!(vpp->mirror & VA_MIRROR_VERTICAL)) < 0 ||
+	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+			 V4L2_SEL_TGT_CROP, &vpp->src_region) < 0 ||
+	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+			 V4L2_SEL_TGT_COMPOSE, &vpp->dst_region) < 0)
 		goto fail;
 
 	reqbufs = (struct v4l2_requestbuffers) {
@@ -822,6 +843,10 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 	vpp->dst_width = dst->width;
 	vpp->dst_height = dst->height;
 	vpp->dst_pitch = dst->pitch;
+	vpp->applied_rotation = vpp->rotation;
+	vpp->applied_mirror = vpp->mirror;
+	vpp->applied_src_region = vpp->src_region;
+	vpp->applied_dst_region = vpp->dst_region;
 
 	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO, "vpp-setup", 0,
 		   "processing %.4s %ux%u to NV12 %ux%u via %s [%s]",
@@ -955,23 +980,6 @@ VAStatus v4l2r_vpp_end_picture(struct v4l2r_context *ctx)
 	status = vpp_configure(ctx, &src_view, &dst_view);
 	if (status != VA_STATUS_SUCCESS)
 		goto done;
-
-	/* VA rotation is clockwise, as is the converter's; VA mirroring is
-	 * applied after the rotation, in output coordinates, matching the
-	 * hardware's combined rotate+mirror addressing. */
-	if (vpp_set_control(vpp->fd, V4L2_CID_ROTATE,
-			    (int32_t)vpp->rotation * 90) < 0 ||
-	    vpp_set_control(vpp->fd, V4L2_CID_HFLIP,
-			    !!(vpp->mirror & VA_MIRROR_HORIZONTAL)) < 0 ||
-	    vpp_set_control(vpp->fd, V4L2_CID_VFLIP,
-			    !!(vpp->mirror & VA_MIRROR_VERTICAL)) < 0 ||
-	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-			 V4L2_SEL_TGT_CROP, &vpp->src_region) < 0 ||
-	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-			 V4L2_SEL_TGT_COMPOSE, &vpp->dst_region) < 0) {
-		status = VA_STATUS_ERROR_OPERATION_FAILED;
-		goto done;
-	}
 
 	status = vpp_run(vpp, &src_view, &dst_view);
 	if (status == VA_STATUS_SUCCESS) {
