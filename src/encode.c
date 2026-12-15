@@ -25,8 +25,11 @@
  *  - Blocking V4L2 encode I/O executes outside drv->api_mutex so concurrent
  *    AVD decodes and additional AVE encode contexts on the same VADisplay are
  *    never stalled.
- *  - On multi-engine SoCs (e.g. M4 Max ave0 + ave1, 2 sessions per engine),
- *    EBUSY at STREAMON fails over automatically to the next encoder node.
+ *  - With several encoder nodes (one per engine), each new context opens
+ *    the capable node with the fewest of this display's contexts on it, so
+ *    concurrent sessions run in parallel on separate engines; a single
+ *    session keeps using the first capable node. A node that fails to open
+ *    is skipped, and EBUSY at STREAMON fails over to the next capable node.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -218,6 +221,54 @@ static bool encoder_supports_dims(const struct v4l2r_encoder *enc,
 	}
 
 	return true;
+}
+
+/*
+ * The capable encoder node with the fewest of this display's encode
+ * contexts on it, skipping the nodes in @skip (a bitmask of indices).
+ * Ties go to the lowest index, so a lone session keeps the first capable
+ * node. Returns -1 when no node is left.
+ */
+_Static_assert(V4L2R_MAX_ENCODERS <= 32, "skip mask holds one bit per node");
+
+static int enc_pick_instance(struct v4l2r_driver *drv, VAProfile profile,
+			     uint32_t w, uint32_t h, uint32_t skip)
+{
+	unsigned int best_load = UINT_MAX;
+	int best = -1;
+
+	for (unsigned int i = 0; i < drv->nb_encoders; i++) {
+		const struct v4l2r_encoder *e = &drv->encoders[i];
+		unsigned int load;
+
+		if (skip & (1u << i))
+			continue;
+		if (!encoder_supports_profile(e, profile) ||
+		    !encoder_supports_dims(e, profile, w, h))
+			continue;
+		load = atomic_load(&e->sessions);
+		if (load < best_load) {
+			best_load = load;
+			best = (int)i;
+		}
+	}
+	return best;
+}
+
+/* Open encoder node @index for @enc and count the session on it. */
+static int enc_open_instance(struct v4l2r_driver *drv, struct v4l2r_enc *enc,
+			     unsigned int index)
+{
+	int fd = open(drv->encoders[index].video_path,
+		      O_RDWR | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return -errno;
+	enc->fd = fd;
+	enc->encoder_index = index;
+	enc->mplane = drv->encoders[index].mplane;
+	atomic_fetch_add(&drv->encoders[index].sessions, 1);
+	return 0;
 }
 
 bool v4l2r_encoder_supports_profile(struct v4l2r_driver *drv, VAProfile profile)
@@ -846,7 +897,8 @@ static void enc_unmap_queues(struct v4l2r_enc *enc)
 	enc->next_cap_buf = 0;
 }
 
-static void enc_stop_and_close(struct v4l2r_enc *enc)
+static void enc_stop_and_close(struct v4l2r_driver *drv,
+			       struct v4l2r_enc *enc)
 {
 	if (enc->fd >= 0 && enc->streaming) {
 		enum v4l2_buf_type out_type = enc->output_format.type;
@@ -861,6 +913,7 @@ static void enc_stop_and_close(struct v4l2r_enc *enc)
 	if (enc->fd >= 0) {
 		close(enc->fd);
 		enc->fd = -1;
+		atomic_fetch_sub(&drv->encoders[enc->encoder_index].sessions, 1);
 	}
 }
 
@@ -880,19 +933,8 @@ VAStatus v4l2r_enc_create(struct v4l2r_context *ctx,
 
 	v4l2r_ensure_encoders(drv);
 
-	for (unsigned int i = 0; i < drv->nb_encoders; i++) {
-		const struct v4l2r_encoder *e = &drv->encoders[i];
-
-		if (!encoder_supports_profile(e, config->profile))
-			continue;
-		if (!encoder_supports_dims(e, config->profile,
-					   ctx->picture_width,
-					   ctx->picture_height))
-			continue;
-		found = (int)i;
-		break;
-	}
-
+	found = enc_pick_instance(drv, config->profile, ctx->picture_width,
+				  ctx->picture_height, 0);
 	if (found < 0) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_UNSUPPORTED,
 			   "enc-create", 0,
@@ -906,22 +948,33 @@ VAStatus v4l2r_enc_create(struct v4l2r_context *ctx,
 	if (!enc)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
-	enc->fd = open(drv->encoders[found].video_path,
-		       O_RDWR | O_NONBLOCK | O_CLOEXEC);
-	if (enc->fd < 0) {
-		int err = -errno;
+	/* Open the least-loaded capable node; one that fails to open (removed,
+	 * or its engine offline) is skipped for the next one. */
+	for (uint32_t skip = 0; found >= 0;
+	     found = enc_pick_instance(drv, config->profile,
+				       ctx->picture_width,
+				       ctx->picture_height, skip)) {
+		int err = enc_open_instance(drv, enc, (unsigned int)found);
 
-		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+		if (err == 0)
+			break;
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING,
 			   v4l2r_diag_errno_category(err), "enc-open", err,
 			   "failed to open encoder %s: %s",
 			   drv->encoders[found].video_path, strerror(-err));
+		skip |= 1u << found;
+	}
+	if (found < 0) {
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_UNSUPPORTED,
+			   "enc-create", 0,
+			   "no V4L2 encoder for %s at %ux%u could be opened",
+			   vaProfileStr(config->profile),
+			   ctx->picture_width, ctx->picture_height);
 		free(enc);
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 
 	pthread_cond_init(&enc->io_cond, NULL);
-	enc->encoder_index = (unsigned int)found;
-	enc->mplane = drv->encoders[found].mplane;
 	enc->coded_fourcc = coded_fourcc;
 	enc->raw_fourcc = raw_fourcc;
 	enc->rc_mode = config->rc_mode;
@@ -965,7 +1018,7 @@ void v4l2r_enc_destroy(struct v4l2r_context *ctx)
 	if (!enc)
 		return;
 
-	enc_stop_and_close(enc);
+	enc_stop_and_close(ctx->drv, enc);
 	pthread_cond_destroy(&enc->io_cond);
 	free(enc);
 	ctx->enc = NULL;
@@ -1810,24 +1863,17 @@ static int enc_start_session(struct v4l2r_context *ctx,
 	if (ret == 0 || ret != -EBUSY)
 		return ret;
 
-	/* Fail over to another encoder node (e.g. ave0 -> ave1 when ave0 has
-	 * reached AVE_MAX_SESSIONS = 2). */
-	unsigned int orig = enc->encoder_index;
+	/* The node is full (e.g. AVE_MAX_SESSIONS reached by other
+	 * processes): fail over to the next least-loaded capable node. */
+	uint32_t skip = 1u << enc->encoder_index;
+	int i;
 
-	for (unsigned int i = 0; i < drv->nb_encoders; i++) {
-		if (i == orig ||
-		    !encoder_supports_profile(&drv->encoders[i], ctx->profile) ||
-		    !encoder_supports_dims(&drv->encoders[i], ctx->profile,
-					   enc->width, enc->height))
+	while ((i = enc_pick_instance(drv, ctx->profile, enc->width,
+				      enc->height, skip)) >= 0) {
+		skip |= 1u << i;
+		enc_stop_and_close(drv, enc);
+		if (enc_open_instance(drv, enc, (unsigned int)i) < 0)
 			continue;
-
-		enc_stop_and_close(enc);
-		enc->fd = open(drv->encoders[i].video_path,
-			       O_RDWR | O_NONBLOCK | O_CLOEXEC);
-		if (enc->fd < 0)
-			continue;
-		enc->encoder_index = i;
-		enc->mplane = drv->encoders[i].mplane;
 
 		ret = enc_configure_and_start_one(ctx, src_view);
 		if (ret == 0)
@@ -2472,7 +2518,7 @@ phase3:
 				   (unsigned long long)enc->frame_count,
 				   strerror(-io_ret));
 		}
-		enc_stop_and_close(enc);
+		enc_stop_and_close(drv, enc);
 		status = (need_start && io_ret == -ENOMEM) ?
 			 VA_STATUS_ERROR_ALLOCATION_FAILED :
 			 VA_STATUS_ERROR_OPERATION_FAILED;

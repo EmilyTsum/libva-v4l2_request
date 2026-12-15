@@ -151,6 +151,7 @@ static struct mock_map mock_maps[MAX_MAPS];
 /* Observed stats & fault injection */
 static unsigned int engine_sessions[3];
 static unsigned int engine_limit[3];
+static bool open_fail_engine[3];
 static int last_engine_used;
 static enum v4l2_memory last_output_memory;
 static uint32_t last_dmabuf_data_offset;
@@ -194,6 +195,7 @@ static void mock_reset(void)
 	for (int i = 0; i < 3; i++) {
 		engine_sessions[i] = 0;
 		engine_limit[i] = 2;
+		open_fail_engine[i] = false;
 		poll_hold_engine[i] = false;
 	}
 	last_engine_used = -1;
@@ -426,6 +428,10 @@ int __wrap_open(const char *path, int flags, ...)
 {
 	if (!strcmp(path, "mock-ave0")) {
 		assert(flags & O_CLOEXEC);
+		if (open_fail_engine[0]) {
+			errno = ENODEV;
+			return -1;
+		}
 		pthread_mutex_lock(&mock_lock);
 		int fd = alloc_mock_fd(MOCK_FD_AVE, 0);
 		pthread_mutex_unlock(&mock_lock);
@@ -433,6 +439,10 @@ int __wrap_open(const char *path, int flags, ...)
 	}
 	if (!strcmp(path, "mock-ave1")) {
 		assert(flags & O_CLOEXEC);
+		if (open_fail_engine[1]) {
+			errno = ENODEV;
+			return -1;
+		}
 		pthread_mutex_lock(&mock_lock);
 		int fd = alloc_mock_fd(MOCK_FD_AVE, 1);
 		pthread_mutex_unlock(&mock_lock);
@@ -2132,6 +2142,74 @@ static void test_multi_ave_failover(void)
 	assert_no_leaks();
 }
 
+static VAContextID spread_create(VAConfigID cfg, VASurfaceID *surf)
+{
+	VAContextID ctx;
+
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, 0, surf, 1, &ctx) ==
+	       VA_STATUS_SUCCESS);
+	return ctx;
+}
+
+static void test_multi_ave_spread(void)
+{
+	init_ave_driver();
+	struct v4l2r_driver *drv = v4l2r_driver(&g_va);
+
+	VAConfigID cfg;
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264Main, VAEntrypointEncSlice,
+				   NULL, 0, &cfg) == VA_STATUS_SUCCESS);
+	VASurfaceID surf[2];
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, 640, 360,
+				      surf, 2, NULL, 0) == VA_STATUS_SUCCESS);
+	fill_surface_putimage(surf[0], VA_FOURCC_NV12, 640, 360, 0xd1, 0xe2);
+	fill_surface_putimage(surf[1], VA_FOURCC_NV12, 640, 360, 0xa3, 0xb4);
+
+	/* A lone session keeps the first capable node. */
+	VAContextID a = spread_create(cfg, &surf[0]);
+	run_one_h264_frame(a, surf[0], 0xd1, 0xe2);
+	assert(last_engine_used == 0);
+
+	/* A concurrent session goes to the idle second node. */
+	VAContextID b = spread_create(cfg, &surf[1]);
+	run_one_h264_frame(b, surf[1], 0xa3, 0xb4);
+	assert(last_engine_used == 1);
+	assert(drv->encoders[0].sessions == 1 && drv->encoders[1].sessions == 1);
+
+	/* Closing one frees its node for the next session. */
+	assert(g_vt.vaDestroyContext(&g_va, a) == VA_STATUS_SUCCESS);
+	assert(drv->encoders[0].sessions == 0);
+	VAContextID c = spread_create(cfg, &surf[0]);
+	run_one_h264_frame(c, surf[0], 0xd1, 0xe2);
+	assert(last_engine_used == 0);
+	assert(g_vt.vaDestroyContext(&g_va, b) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, c) == VA_STATUS_SUCCESS);
+	assert(drv->encoders[0].sessions == 0 && drv->encoders[1].sessions == 0);
+
+	/* A node that fails to open is skipped: both sessions share ave0. */
+	open_fail_engine[1] = true;
+	a = spread_create(cfg, &surf[0]);
+	b = spread_create(cfg, &surf[1]);
+	assert(drv->encoders[0].sessions == 2 && drv->encoders[1].sessions == 0);
+	run_one_h264_frame(b, surf[1], 0xa3, 0xb4);
+	assert(last_engine_used == 0);
+	assert(g_vt.vaDestroyContext(&g_va, a) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, b) == VA_STATUS_SUCCESS);
+
+	/* With no node that opens, CreateContext fails cleanly. */
+	open_fail_engine[0] = true;
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, 0, surf, 1, &a) ==
+	       VA_STATUS_ERROR_OPERATION_FAILED);
+	open_fail_engine[0] = false;
+	open_fail_engine[1] = false;
+	assert(drv->encoders[0].sessions == 0 && drv->encoders[1].sessions == 0);
+
+	assert(g_vt.vaDestroySurfaces(&g_va, surf, 2) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+	term_ave_driver();
+	assert_no_leaks();
+}
+
 static void test_error_paths(void)
 {
 	init_ave_driver();
@@ -3059,6 +3137,8 @@ int main(int argc, char **argv)
 		test_dmabuf_import();
 	else if (!strcmp(t, "multi-ave-failover"))
 		test_multi_ave_failover();
+	else if (!strcmp(t, "multi-ave-spread"))
+		test_multi_ave_spread();
 	else if (!strcmp(t, "error-paths"))
 		test_error_paths();
 	else if (!strcmp(t, "1080p-crop"))

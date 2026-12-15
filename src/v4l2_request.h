@@ -693,6 +693,10 @@ struct v4l2r_encoder {
 	bool has_prioritize_speed;
 	struct v4l2r_dimensions h264_dims;
 	struct v4l2r_dimensions hevc_dims;
+	/* Encode contexts of this display holding a file descriptor on this
+	 * node. New contexts go to the least-loaded capable node, so
+	 * concurrent sessions run on separate engines. */
+	_Atomic unsigned int sessions;
 };
 
 struct v4l2r_enc_buf {
