@@ -28,6 +28,9 @@ static struct {
     uint64_t capture_queued, capture_ready;
     int request_output, request_video;
     bool request_done;
+    /* Like the scaler, refuse rotation, mirroring and selections
+     * (VIDIOC_S_CTRL, VIDIOC_S_SELECTION) while streaming. */
+    bool streaming;
     struct v4l2_format formats[2];
 } fds[LIMIT];
 static struct { void *ptr; size_t size; } maps[LIMIT], heaps[LIMIT];
@@ -362,13 +365,19 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         }
         return 0;
     }
+    if ((request == VIDIOC_S_CTRL || request == VIDIOC_S_SELECTION) &&
+        fds[i].streaming) {
+        errno = EBUSY; return -1;
+    }
+    if (request == VIDIOC_STREAMON) { fds[i].streaming = true; return 0; }
     if (request == VIDIOC_STREAMOFF) {
+        fds[i].streaming = false;
         if (V4L2_TYPE_IS_OUTPUT(*(enum v4l2_buf_type *)arg))
             fds[i].output_queued = fds[i].output_ready = 0;
         else fds[i].capture_queued = fds[i].capture_ready = 0;
         return 0;
     }
-    if (request == VIDIOC_REQBUFS || request == VIDIOC_STREAMON ||
+    if (request == VIDIOC_REQBUFS ||
         request == VIDIOC_S_EXT_CTRLS || request == VIDIOC_S_CTRL || request == VIDIOC_S_SELECTION)
         return 0;
     fprintf(stderr, "unmodelled ioctl %s %#lx\n", name, request); abort();
@@ -801,14 +810,26 @@ static unsigned int sweep_run(const char *name, unsigned int point)
         failed_surface(sid);
     if (vpp) {
         /* A rejected VPP job tears down its instance and can retry. */
-        assert(table.vaBeginPicture(&va, id, sid) == VA_STATUS_SUCCESS);
         VAProcPipelineParameterBuffer params = {.surface = src};
-        VABufferID buf;
-        assert(v4l2r_CreateBuffer(&va, id, VAProcPipelineParameterBufferType,
-            sizeof(params), 1, &params, &buf) == VA_STATUS_SUCCESS);
-        assert(table.vaRenderPicture(&va, id, &buf, 1) == VA_STATUS_SUCCESS);
-        assert(table.vaEndPicture(&va, id) == VA_STATUS_SUCCESS);
-        assert(table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
+        VARectangle region = {0, 0, 48, 48};
+        for (int step = 0; step < (point ? 1 : 5); step++) {
+            /* Reuse identical state, then change one setting per blit. */
+            int previous = ctx->vpp->fd;
+            if (step == 1) params.rotation_state = VA_ROTATION_180;
+            if (step == 2) params.mirror_state = VA_MIRROR_HORIZONTAL;
+            if (step == 3) params.surface_region = &region;
+            if (step == 4) params.output_region = &region;
+            assert(table.vaBeginPicture(&va, id, sid) == VA_STATUS_SUCCESS);
+            VABufferID buf;
+            assert(v4l2r_CreateBuffer(&va, id, VAProcPipelineParameterBufferType,
+                sizeof(params), 1, &params, &buf) == VA_STATUS_SUCCESS);
+            assert(table.vaRenderPicture(&va, id, &buf, 1) == VA_STATUS_SUCCESS);
+            assert(table.vaEndPicture(&va, id) == VA_STATUS_SUCCESS);
+            assert(table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
+            /* The mock encodes the open generation in the descriptor. */
+            if (!point)
+                assert((ctx->vpp->fd == previous) == (step == 0));
+        }
         V4L2R_CONFIG(drv, cfg)->codec = &codec;
     }
     if (!strncmp(name, "decode", 6) && status != VA_STATUS_SUCCESS) {

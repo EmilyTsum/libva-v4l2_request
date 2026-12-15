@@ -1043,6 +1043,10 @@ struct v4l2r_vpp {
 	uint32_t src_width, src_height, src_pitch;
 	uint32_t dst_width, dst_height, dst_pitch;
 
+	/* The scaler rejects control and selection changes while streaming. */
+	uint32_t applied_rotation, applied_mirror;
+	VARectangle applied_src_region, applied_dst_region;
+
 	/* Pipeline parameters of the picture being assembled. */
 	struct v4l2r_surface *src_surface;
 	VARectangle src_region;
