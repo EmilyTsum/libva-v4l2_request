@@ -329,6 +329,9 @@ struct v4l2r_surface {
 	/* A finished or in-flight decode still needs (or is undergoing) AV1
 	 * film grain synthesis into this display surface. Protected by ctx->mutex. */
 	bool fgs_pending;
+	/* Encode context whose queued frame still reads this surface, until
+	 * v4l2r_enc_finish(). Protected by api_mutex. */
+	struct v4l2r_context *enc_pending;
 	/* Codec scratch, e.g. the AV1 order hint of the decoded frame. */
 	uint32_t codec_tag;
 };
@@ -425,6 +428,9 @@ struct v4l2r_buffer {
 	bool derived;
 	/* Image storage has a fixed layout and is released by DestroyImage. */
 	bool image_owned;
+	/* A coded buffer whose frame is queued but not yet collected, so
+	 * MapBuffer must finish it first. Protected by drv->mutex. */
+	bool enc_pending;
 };
 
 struct v4l2r_image {
@@ -759,6 +765,16 @@ struct v4l2r_enc {
 	struct v4l2r_enc_buf dmabuf_bounce;
 	uint64_t frame_count;
 
+	/* The frame EndPicture queued, collected by v4l2r_enc_finish() (at
+	 * SyncSurface, MapBuffer of its coded buffer, or the next
+	 * BeginPicture). Protected by api_mutex. */
+	bool pending;
+	VABufferID pending_coded_id;
+	struct v4l2r_surface *pending_src;
+	int pending_fds[VIDEO_MAX_PLANES];
+	unsigned int nb_pending_fds;
+	uint64_t pending_deadline;
+
 	/* Per-picture state between BeginPicture and EndPicture. */
 	struct v4l2r_surface *src_surface;
 	VABufferID coded_buf_id;
@@ -779,6 +795,9 @@ struct v4l2r_driver {
 	pthread_mutex_t mutex;
 	/* Serialize context/surface entrypoints against context teardown. */
 	pthread_mutex_t api_mutex;
+	/* Broadcast under api_mutex whenever an encode context's V4L2 I/O
+	 * ends or its queued frame is collected or dropped. */
+	pthread_cond_t enc_cond;
 
 	struct v4l2r_decoder decoders[V4L2R_MAX_DECODERS];
 	unsigned int nb_decoders;
@@ -1095,6 +1114,12 @@ VAStatus v4l2r_enc_begin_picture(struct v4l2r_context *ctx,
 VAStatus v4l2r_enc_render_buffer(struct v4l2r_context *ctx,
 				 struct v4l2r_buffer *buf);
 VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx);
+/* Collect the frame an encode context queued (api_mutex held). */
+VAStatus v4l2r_enc_finish(struct v4l2r_context *ctx);
+/* Finish the queued encode reading @surface, if any (api_mutex held). */
+VAStatus v4l2r_enc_sync_surface(struct v4l2r_surface *surface);
+/* Finish the queued encode writing coded buffer @id (api_mutex held). */
+VAStatus v4l2r_enc_sync_coded(struct v4l2r_driver *drv, VABufferID id);
 
 VAStatus v4l2r_QueryVideoProcFilters(VADriverContextP va_ctx,
 				     VAContextID context_id,

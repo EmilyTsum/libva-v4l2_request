@@ -1311,6 +1311,7 @@ VAStatus v4l2r_Terminate(VADriverContextP va_ctx)
 
 	pthread_mutex_destroy(&drv->mutex);
 	pthread_mutex_destroy(&drv->api_mutex);
+	pthread_cond_destroy(&drv->enc_cond);
 
 	free(drv);
 	v4l2r_diag_flush();
@@ -1462,6 +1463,7 @@ VAStatus V4L2R_DRIVER_INIT(VADriverContextP va_ctx)
 
 	pthread_mutex_init(&drv->mutex, NULL);
 	pthread_mutex_init(&drv->api_mutex, NULL);
+	pthread_cond_init(&drv->enc_cond, NULL);
 	va_ctx->pDriverData = drv;
 	v4l2r_lock_surface_api(vtable);
 

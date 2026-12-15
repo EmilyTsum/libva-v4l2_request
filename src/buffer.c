@@ -148,6 +148,20 @@ VAStatus v4l2r_MapBuffer(VADriverContextP va_ctx, VABufferID buf_id, void **pbuf
 
 	pthread_mutex_lock(&drv->mutex);
 	buffer = V4L2R_BUFFER(drv, buf_id);
+	if (buffer && buffer->enc_pending) {
+		/* The frame is still on the encoder: collect it under
+		 * api_mutex, taken after drv->mutex is dropped (lock order). */
+		VAStatus status;
+
+		pthread_mutex_unlock(&drv->mutex);
+		pthread_mutex_lock(&drv->api_mutex);
+		status = v4l2r_enc_sync_coded(drv, buf_id);
+		pthread_mutex_unlock(&drv->api_mutex);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+		pthread_mutex_lock(&drv->mutex);
+		buffer = V4L2R_BUFFER(drv, buf_id);
+	}
 	if (!buffer) {
 		pthread_mutex_unlock(&drv->mutex);
 		return VA_STATUS_ERROR_INVALID_BUFFER;
