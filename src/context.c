@@ -1013,7 +1013,7 @@ static int capture_attach_backing(struct v4l2r_context *ctx, int index,
 static int capture_buffer_bind(struct v4l2r_context *ctx,
 			       struct v4l2r_surface *surface)
 {
-	int index = surface->capture_index;
+	int index;
 	bool repointed = false;
 
 	/* Refresh the completion counter with anything already finished. */
@@ -1036,6 +1036,9 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	if (surface->fgs_pending &&
 	    v4l2r_fgs_wait(surface) != VA_STATUS_SUCCESS)
 		return -EIO;
+
+	/* Completing an FGS job can detach this surface from CAPTURE. */
+	index = surface->capture_index;
 
 	if (!ctx->capture_memory) {
 		if (!ctx->conv && surface->backing) {
