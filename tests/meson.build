@@ -324,16 +324,19 @@ early_export_backing = executable('early-export-backing', 'early-export-backing.
 test('early-export-backing', early_export_backing, timeout: 10,
   env: linear_export_env)
 
-main10_rt_format = executable('main10-rt-format', 'main10-rt-format.c', driver_sources,
-  c_args: ['-UNDEBUG'],
-  include_directories: [root_inc, include_directories('../src')],
-  dependencies: [libva_dep, libdrm_dep, threads_dep],
-  link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=access', '-Wl,--wrap=poll',
-              '-Wl,--wrap=open', '-Wl,--wrap=open64',
-              '-Wl,--wrap=__open_2', '-Wl,--wrap=__open64_2',
-              '-Wl,--wrap=close'])
-test('main10-rt-format', main10_rt_format, timeout: 10,
-  env: linear_export_env)
+# The syscall wrappers in main10-rt-format.c require both features.
+if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1 and conf.get('HAVE_V4L2_CTRL_HEVC') == 1
+  main10_rt_format = executable('main10-rt-format', 'main10-rt-format.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=access', '-Wl,--wrap=poll',
+                '-Wl,--wrap=open', '-Wl,--wrap=open64',
+                '-Wl,--wrap=__open_2', '-Wl,--wrap=__open64_2',
+                '-Wl,--wrap=close'])
+  test('main10-rt-format', main10_rt_format, timeout: 10,
+    env: linear_export_env)
+endif
 
 # The offline AVE encoder model needs the encoder UAPI and libva 2.13 (see
 # have_ave_offline_suite in meson.build).
