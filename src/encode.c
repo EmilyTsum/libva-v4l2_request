@@ -78,6 +78,14 @@
 #define V4L2R_ENC_HEVC_MAX_BITRATE	40000000u
 #define V4L2R_AVE_HEVC_MAX_SAMPLES	8912896ull
 
+/*
+ * A sequence with intra_period and intra_idr_period both 0 asks for no
+ * periodic keyframes: only the first frame and the ones the client marks
+ * IDR. V4L2 gives no value for that, so the session asks for the longest
+ * GOP the encoder's control allows.
+ */
+#define V4L2R_ENC_GOP_OPEN		UINT32_MAX
+
 #ifdef V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY
 /*
  * Apple AVE constant-quality QP curve (ave_cq_qp[0..100] in ave-sess.c):
@@ -1032,6 +1040,7 @@ static VAStatus enc_parse_misc_param(struct v4l2r_context *ctx,
 				enc->bitrate_peak = 0;
 			}
 		}
+		enc->drop_filler = rc.rc_flags.bits.disable_bit_stuffing;
 		if (rc.min_qp)
 			enc->min_qp = clamp_u32(rc.min_qp, 0, 51);
 		if (rc.max_qp)
@@ -1136,6 +1145,8 @@ static VAStatus enc_parse_h264_seq(struct v4l2r_context *ctx,
 		enc->gop_size = clamp_u32(seq->intra_idr_period, 1, 65535);
 	else if (seq->intra_period)
 		enc->gop_size = clamp_u32(seq->intra_period, 1, 65535);
+	else
+		enc->gop_size = V4L2R_ENC_GOP_OPEN;
 
 	/* In VBR mode clients write peak bitrate into seq->bits_per_second
 	 * while MiscParameterTypeRateControl carries target_percentage; never
@@ -1188,6 +1199,8 @@ static VAStatus enc_parse_hevc_seq(struct v4l2r_context *ctx,
 		enc->gop_size = clamp_u32(seq->intra_idr_period, 1, 65535);
 	else if (seq->intra_period)
 		enc->gop_size = clamp_u32(seq->intra_period, 1, 65535);
+	else
+		enc->gop_size = V4L2R_ENC_GOP_OPEN;
 
 	if (seq->bits_per_second && !enc->have_rc_bitrate)
 		enc->bitrate = clamp_u32(seq->bits_per_second,
@@ -1492,8 +1505,20 @@ static int enc_apply_session_controls(struct v4l2r_context *ctx)
 	}
 	(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
 			   V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
-	(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-			   (int32_t)clamp_u32(enc->gop_size, 0, 65535));
+	if (enc->gop_size == V4L2R_ENC_GOP_OPEN) {
+		struct v4l2_query_ext_ctrl gop = {
+			.id = V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+		};
+
+		/* Without a range to read, the encoder keeps its own GOP. */
+		if (ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &gop) == 0 && gop.maximum > 0)
+			(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+					   (int32_t)(gop.maximum > INT32_MAX ?
+						     INT32_MAX : gop.maximum));
+	} else {
+		(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+				   (int32_t)clamp_u32(enc->gop_size, 0, 65535));
+	}
 
 	if (hevc) {
 #ifdef V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
@@ -1998,6 +2023,44 @@ fail:
 	return VA_STATUS_ERROR_ALLOCATION_FAILED;
 }
 
+/*
+ * Offset of the first Annex-B start code at or after @from, its zero_byte
+ * included when it has one, or @len when there is none.
+ */
+static uint32_t annexb_next_start(const uint8_t *data, uint32_t len, uint32_t from)
+{
+	for (uint32_t i = from; i + 3 <= len; i++)
+		if (!data[i] && !data[i + 1] && data[i + 2] == 1)
+			return (i > from && !data[i - 1]) ? i - 1 : i;
+	return len;
+}
+
+/*
+ * Remove filler data NAL units (H.264 type 12, HEVC FD_NUT 38) from an
+ * Annex-B access unit in place and return its new length. Filler payload
+ * is 0xff bytes and a stop bit, so it never holds a start code.
+ */
+static uint32_t enc_drop_filler(uint8_t *data, uint32_t len, bool hevc)
+{
+	uint32_t at = annexb_next_start(data, len, 0);
+	uint32_t out = at;
+
+	while (at < len) {
+		uint32_t hdr = at + (data[at + 2] == 1 ? 3 : 4);
+		uint32_t end = annexb_next_start(data, len, hdr);
+		bool filler = hdr < len &&
+			      (hevc ? ((data[hdr] >> 1) & 0x3f) == 38 :
+				      (data[hdr] & 0x1f) == 12);
+
+		if (!filler) {
+			memmove(data + out, data + at, end - at);
+			out += end - at;
+		}
+		at = end;
+	}
+	return out;
+}
+
 static VAStatus enc_store_coded(struct v4l2r_buffer *coded,
 				const void *src, uint32_t len)
 {
@@ -2436,6 +2499,15 @@ phase3:
 			status = enc_store_coded(coded,
 						 (const uint8_t *)cb->addr + coded_off,
 						 coded_used - coded_off);
+			/* CBR pads frames up to the rate with filler data; a
+			 * client that disabled bit stuffing does not want it
+			 * sent. The rate control itself is unchanged. */
+			if (status == VA_STATUS_SUCCESS && enc->drop_filler &&
+			    enc->rc_mode == VA_RC_CBR)
+				coded->coded_seg.size =
+					enc_drop_filler(coded->data,
+							coded->coded_seg.size,
+							profile_is_hevc(ctx->profile));
 			pthread_mutex_unlock(&drv->mutex);
 		}
 	}

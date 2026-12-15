@@ -164,6 +164,7 @@ static int inject_qbuf_errno;
 static bool inject_cap_error_flag;
 static bool inject_poll_timeout;
 static bool inject_bframes_reject;
+static bool inject_filler;
 static bool inject_sfmt_clamp_height;
 static bool fast_clock;
 static uint64_t mock_clock_ns;
@@ -208,6 +209,7 @@ static void mock_reset(void)
 	inject_cap_error_flag = false;
 	inject_poll_timeout = false;
 	inject_bframes_reject = false;
+	inject_filler = false;
 	inject_sfmt_clamp_height = false;
 	fast_clock = false;
 	mock_clock_ns = 1000000000ull;
@@ -704,6 +706,14 @@ static void ave_produce_frame(struct mock_fd *f, int cap_idx,
 		p[n++] = (uint8_t)((f->bitrate_peak / 100000) & 0xff);
 	}
 
+	/* CBR padding as ave-sess.c writes it: a filler data NAL unit. */
+	if (inject_filler && !is_hevc &&
+	    f->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) {
+		uint8_t filler[] = { 0x00, 0x00, 0x00, 0x01, 0x0c, 0xff, 0xff, 0xff, 0x80 };
+		memcpy(p + n, filler, sizeof(filler));
+		n += sizeof(filler);
+	}
+
 	if (inject_cap_error_flag)
 		cb->flags |= V4L2_BUF_FLAG_ERROR;
 
@@ -803,6 +813,11 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 		if (q->id == V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED) {
 			q->minimum = 0;
 			q->maximum = 1;
+			return 0;
+		}
+		if (q->id == V4L2_CID_MPEG_VIDEO_GOP_SIZE) {
+			q->minimum = 0;
+			q->maximum = 65535;
 			return 0;
 		}
 		errno = EINVAL;
@@ -1609,6 +1624,107 @@ static void test_h264_vbr_lifecycle(void)
 	assert(last_ctrl_snapshot.bitrate == 12000000);
 
 	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &surf, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+	term_ave_driver();
+	assert_no_leaks();
+}
+
+/* Encode one H.264 frame on @ctx into a fresh coded buffer and return its
+ * size; @extra are rendered after the picture parameters. */
+static uint32_t encode_h264_frame(VAContextID ctx, VASurfaceID surf, bool idr,
+				  VABufferID *extra, int nb_extra,
+				  uint8_t *out, size_t out_size)
+{
+	VABufferID coded_id, pic_id;
+	VACodedBufferSegment *seg = NULL;
+	uint32_t size;
+
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType, 65536, 1,
+				   NULL, &coded_id) == VA_STATUS_SUCCESS);
+	VAEncPictureParameterBufferH264 pic = {
+		.coded_buf = coded_id,
+		.pic_fields.bits.idr_pic_flag = idr,
+	};
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+				   sizeof(pic), 1, &pic, &pic_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaRenderPicture(&g_va, ctx, extra, nb_extra) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaRenderPicture(&g_va, ctx, &pic_id, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaMapBuffer(&g_va, coded_id, (void **)&seg) == VA_STATUS_SUCCESS);
+	size = seg->size;
+	assert(size <= out_size);
+	memcpy(out, seg->buf, size);
+	assert(g_vt.vaUnmapBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, pic_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	for (int i = 0; i < nb_extra; i++)
+		assert(g_vt.vaDestroyBuffer(&g_va, extra[i]) == VA_STATUS_SUCCESS);
+	return size;
+}
+
+/*
+ * A low-delay client (remote desktop) asks for no periodic keyframes with
+ * intra_period = intra_idr_period = 0, and for CBR without bit stuffing.
+ * The session gets the longest GOP the control allows, and the filler the
+ * encoder pads CBR frames with is dropped while stuffing is disabled.
+ */
+static void test_h264_open_gop_filler(void)
+{
+	init_ave_driver();
+	inject_filler = true;
+
+	VAConfigAttrib cfg_attrs[] = {
+		{ .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
+		{ .type = VAConfigAttribRateControl, .value = VA_RC_CBR },
+	};
+	VAConfigID cfg;
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264High, VAEntrypointEncSlice,
+				   cfg_attrs, 2, &cfg) == VA_STATUS_SUCCESS);
+	VASurfaceID surf;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, 640, 360,
+				      &surf, 1, NULL, 0) == VA_STATUS_SUCCESS);
+	VAContextID ctx;
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360, 0x33, 0x88);
+
+	VAEncSequenceParameterBufferH264 seq = {
+		.level_idc = 41,
+		.intra_period = 0,
+		.intra_idr_period = 0,
+		.ip_period = 1,
+		.bits_per_second = 6000000,
+	};
+	VAEncMiscParameterRateControl rc = {
+		.bits_per_second = 6000000,
+		.target_percentage = 100,
+	};
+	rc.rc_flags.bits.disable_bit_stuffing = 1;
+	uint8_t bs[256];
+	VABufferID extra[2];
+
+	/* Frame 0: SPS + PPS + IDR, no filler. */
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSequenceParameterBufferType,
+				   sizeof(seq), 1, &seq, &extra[0]) == VA_STATUS_SUCCESS);
+	extra[1] = create_misc_buf(ctx, VAEncMiscParameterTypeRateControl, &rc, sizeof(rc));
+	assert(encode_h264_frame(ctx, surf, true, extra, 2, bs, sizeof(bs)) == 23);
+	assert(bs[17] == 0x65);
+	assert(last_ctrl_snapshot.bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
+	assert(last_ctrl_snapshot.gop_size == 65535);
+
+	/* Frame 1: P slice, filler still dropped. */
+	assert(encode_h264_frame(ctx, surf, false, NULL, 0, bs, sizeof(bs)) == 10);
+	assert(bs[4] == 0x41);
+
+	/* Frame 2: stuffing allowed again, the filler stays. */
+	rc.rc_flags.bits.disable_bit_stuffing = 0;
+	extra[0] = create_misc_buf(ctx, VAEncMiscParameterTypeRateControl, &rc, sizeof(rc));
+	assert(encode_h264_frame(ctx, surf, false, extra, 1, bs, sizeof(bs)) == 19);
+	assert(bs[4] == 0x41 && bs[14] == 0x0c && bs[18] == 0x80);
+
 	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
 	assert(g_vt.vaDestroySurfaces(&g_va, &surf, 1) == VA_STATUS_SUCCESS);
 	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
@@ -2933,6 +3049,8 @@ int main(int argc, char **argv)
 		test_discovery();
 	else if (!strcmp(t, "h264-vbr"))
 		test_h264_vbr_lifecycle();
+	else if (!strcmp(t, "h264-open-gop-filler"))
+		test_h264_open_gop_filler();
 	else if (!strcmp(t, "hevc-main-cqp"))
 		test_hevc_main_cqp();
 	else if (!strcmp(t, "hevc-main10-p010"))
