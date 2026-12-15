@@ -351,7 +351,8 @@ if have_ave_offline_suite
                 '-Wl,--wrap=lseek', '-Wl,--wrap=lseek64',
                 '-Wl,--wrap=mmap', '-Wl,--wrap=mmap64', '-Wl,--wrap=munmap',
                 '-Wl,--wrap=access', '-Wl,--wrap=clock_gettime'])
-  foreach case : ['discovery', 'h264-vbr', 'hevc-main-cqp', 'hevc-main10-p010',
+  foreach case : ['discovery', 'h264-vbr', 'h264-open-gop-filler',
+                  'hevc-main-cqp', 'hevc-main10-p010',
                   'dmabuf-import', 'multi-ave-failover', 'error-paths',
                   '1080p-crop', 'limits', 'modifiers-prime', 'rc-qp',
                   'concurrency-uaf']
