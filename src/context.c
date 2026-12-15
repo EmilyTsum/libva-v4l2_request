@@ -444,10 +444,18 @@ static int select_capture_format(struct v4l2r_context *ctx,
 	uint32_t height = surface->backing ? surface->backing->height :
 					     ctx->picture_height;
 
-	/* A surface exported before its first decode already told the client
-	 * its layout; keep linear when its backing is linear. */
+	/* With a separate AV1 display target the scaler already reads
+	 * CAPTURE. Keep the clean DPB compressed behind the linear export
+	 * only if the scaler can consume this exact Interchange format. */
 	uint32_t twin = v4l2r_interchange_twin(best);
-	if (twin && surface->backing && surface->backing->pixelformat != twin)
+	bool split = twin && ctx->profile == VAProfileAV1Profile0 &&
+		ctx->is_avd && ctx->pic.display_target && surface->backing &&
+		surface->backing->av1_display && surface->backing->pixelformat == best &&
+		ctx->pic.display_target->backing &&
+		ctx->pic.display_target->backing->av1_display &&
+		v4l2r_converter_has_av1_fgs(ctx->drv) &&
+		v4l2r_converter_supports(ctx->drv, twin);
+	if (twin && !split && surface->backing && surface->backing->pixelformat != twin)
 		twin = 0;
 	if (twin) {
 		const char *reason = NULL;
@@ -469,6 +477,7 @@ static int select_capture_format(struct v4l2r_context *ctx,
 			reason = "CAPTURE size off the picture tile grid";
 
 		if (!reason) {
+			ctx->split_av1 = split;
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
 				   "capture-format", 0,
 				   "using Apple Interchange %.4s instead of %.4s",
@@ -477,7 +486,7 @@ static int select_capture_format(struct v4l2r_context *ctx,
 		}
 
 		/* The exported layout cannot change any more. */
-		if (surface->backing) {
+		if (surface->backing && !split) {
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
 				   V4L2R_DIAG_UNSUPPORTED, "capture-format", 0,
 				   "exported Apple Interchange %.4s surface "
@@ -1041,7 +1050,7 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	index = surface->capture_index;
 
 	if (!ctx->capture_memory) {
-		if (!ctx->conv && surface->backing) {
+		if (!ctx->conv && !ctx->split_av1 && surface->backing) {
 			ctx->capture_memory = V4L2_MEMORY_DMABUF;
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
 				   "capture-memory", 0,
@@ -1061,7 +1070,7 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 				   "cannot convert into the already-exported surface layout");
 			return -EINVAL;
 		}
-	} else if (surface->backing &&
+	} else if (!ctx->split_av1 && surface->backing &&
 		   (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
 		    !backing_matches_capture(ctx, surface->backing))) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_CLIENT,
@@ -1294,7 +1303,7 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 	 * DMABUF mode the backing IS the CAPTURE buffer's memory, keep it
 	 * too (the buffer holds its own fds, so this only affects the
 	 * client-visible export, which must stay stable). */
-	if (!ctx->conv && ctx->capture_memory != V4L2_MEMORY_DMABUF)
+	if (!ctx->conv && !ctx->split_av1 && ctx->capture_memory != V4L2_MEMORY_DMABUF)
 		v4l2r_surface_free_backing(surface);
 
 	if (starting) {

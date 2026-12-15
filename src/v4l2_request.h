@@ -303,6 +303,8 @@ struct v4l2r_surface_backing {
 	int dmabuf_fd[VIDEO_MAX_PLANES];
 	void *map[VIDEO_MAX_PLANES];
 	bool imported;
+	/* Early-exported linear storage must survive a change of AV1 role. */
+	bool av1_display;
 };
 
 struct v4l2r_surface {
@@ -482,6 +484,8 @@ struct v4l2r_context {
 	 * capture_buffer_bind() in context.c. 0 until decided.
 	 */
 	enum v4l2_memory capture_memory;
+	/* Separate Interchange references and linear client display storage. */
+	bool split_av1;
 
 	struct v4l2r_output_buffer output[V4L2R_OUTPUT_BUFFERS];
 	uint8_t next_output;

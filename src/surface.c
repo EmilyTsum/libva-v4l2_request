@@ -1633,6 +1633,34 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 			    VA_STATUS_ERROR_OPERATION_FAILED;
 }
 
+/* The client can export a common pool for clean AV1 references and
+ * display targets before the first picture signals grain. The scaler
+ * writes linear NV12/P010 only. Decide before exporting any descriptor;
+ * never replace an imported or previously exported allocation. */
+static bool av1_linear_export(struct v4l2r_driver *drv,
+			     const struct v4l2r_surface *surface)
+{
+	struct v4l2r_context *ctx;
+	unsigned int it = 0;
+	bool match = false;
+
+	if (surface->ctx || surface->backing ||
+	    !(surface->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_DECODER))
+		return false;
+
+	pthread_mutex_lock(&drv->mutex);
+	while ((ctx = v4l2r_handles_next(&drv->contexts, &it, NULL))) {
+		if (ctx->profile == VAProfileAV1Profile0 && ctx->is_avd &&
+		    ctx->picture_width == surface->width &&
+		    ctx->picture_height == surface->height) {
+			match = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&drv->mutex);
+	return match && v4l2r_converter_has_av1_fgs(drv);
+}
+
 /* Backing for a bare (unbound) surface, sized like the surface itself. */
 VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 				     struct v4l2r_surface *surface)
@@ -1663,13 +1691,18 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 		(surface->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER) &&
 		!(surface->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_DECODER);
 	uint32_t twin = prefer_encoder ? 0 : v4l2r_interchange_twin(pixelformat);
-	if (twin && surface->rt_format != VA_RT_FORMAT_YUV400 &&
+	bool display = twin && av1_linear_export(drv, surface);
+	if (twin && !display &&
+	    surface->rt_format != VA_RT_FORMAT_YUV400 &&
 	    backing_alloc(drv, surface, surface->width, surface->height,
 				  twin, pixelformat) == VA_STATUS_SUCCESS)
 		return VA_STATUS_SUCCESS;
 
-	return backing_alloc(drv, surface, surface->width, surface->height,
-			     pixelformat, 0);
+	VAStatus status = backing_alloc(drv, surface, surface->width, surface->height,
+					pixelformat, 0);
+	if (status == VA_STATUS_SUCCESS)
+		surface->backing->av1_display = display;
+	return status;
 }
 
 /*
@@ -1947,7 +1980,7 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 		    b->plane_size[0] >= min_size)
 			return VA_STATUS_SUCCESS;
 
-		if (b->imported)
+		if (b->imported || b->av1_display)
 			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
 		v4l2r_surface_free_backing(surface);
@@ -2117,7 +2150,8 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 		    v4l2r_surface_convert_backing(drv, surface) !=
 		    VA_STATUS_SUCCESS)
 			return VA_STATUS_ERROR_OPERATION_FAILED;
-	} else if (surface->ctx && surface->capture_index >= 0) {
+	} else if (surface->ctx && !surface->ctx->split_av1 &&
+		   surface->capture_index >= 0) {
 		return v4l2r_surface_capture_view(surface, need_maps, view);
 	}
 
