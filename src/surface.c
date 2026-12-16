@@ -631,6 +631,7 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
 {
 	VAStatus status;
 
+
 	/* BeginPicture reserves the target before there is a queued request to
 	 * wait on. Reading/exporting it now would expose old or partial pixels. */
 	if (surface->ctx && surface->ctx->in_picture &&

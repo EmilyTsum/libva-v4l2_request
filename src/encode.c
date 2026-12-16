@@ -25,8 +25,15 @@
  *  - Blocking V4L2 encode I/O executes outside drv->api_mutex so concurrent
  *    AVD decodes and additional AVE encode contexts on the same VADisplay are
  *    never stalled.
- *  - On multi-engine SoCs (e.g. M4 Max ave0 + ave1, 2 sessions per engine),
- *    EBUSY at STREAMON fails over automatically to the next encoder node.
+ *  - vaEndPicture() returns with the frame queued on the engine; the coded
+ *    data is collected at vaSyncSurface() on the source, vaMapBuffer() on
+ *    the coded buffer, or the next picture (v4l2r_enc_finish()). One thread
+ *    can so keep frames of several contexts on the engines at once.
+ *  - With several encoder nodes (one per engine), each new context opens
+ *    the capable node with the fewest of this display's contexts on it, so
+ *    concurrent sessions run in parallel on separate engines; a single
+ *    session keeps using the first capable node. A node that fails to open
+ *    is skipped, and EBUSY at STREAMON fails over to the next capable node.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -218,6 +225,54 @@ static bool encoder_supports_dims(const struct v4l2r_encoder *enc,
 	}
 
 	return true;
+}
+
+/*
+ * The capable encoder node with the fewest of this display's encode
+ * contexts on it, skipping the nodes in @skip (a bitmask of indices).
+ * Ties go to the lowest index, so a lone session keeps the first capable
+ * node. Returns -1 when no node is left.
+ */
+_Static_assert(V4L2R_MAX_ENCODERS <= 32, "skip mask holds one bit per node");
+
+static int enc_pick_instance(struct v4l2r_driver *drv, VAProfile profile,
+			     uint32_t w, uint32_t h, uint32_t skip)
+{
+	unsigned int best_load = UINT_MAX;
+	int best = -1;
+
+	for (unsigned int i = 0; i < drv->nb_encoders; i++) {
+		const struct v4l2r_encoder *e = &drv->encoders[i];
+		unsigned int load;
+
+		if (skip & (1u << i))
+			continue;
+		if (!encoder_supports_profile(e, profile) ||
+		    !encoder_supports_dims(e, profile, w, h))
+			continue;
+		load = atomic_load(&e->sessions);
+		if (load < best_load) {
+			best_load = load;
+			best = (int)i;
+		}
+	}
+	return best;
+}
+
+/* Open encoder node @index for @enc and count the session on it. */
+static int enc_open_instance(struct v4l2r_driver *drv, struct v4l2r_enc *enc,
+			     unsigned int index)
+{
+	int fd = open(drv->encoders[index].video_path,
+		      O_RDWR | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return -errno;
+	enc->fd = fd;
+	enc->encoder_index = index;
+	enc->mplane = drv->encoders[index].mplane;
+	atomic_fetch_add(&drv->encoders[index].sessions, 1);
+	return 0;
 }
 
 bool v4l2r_encoder_supports_profile(struct v4l2r_driver *drv, VAProfile profile)
@@ -846,7 +901,8 @@ static void enc_unmap_queues(struct v4l2r_enc *enc)
 	enc->next_cap_buf = 0;
 }
 
-static void enc_stop_and_close(struct v4l2r_enc *enc)
+static void enc_stop_and_close(struct v4l2r_driver *drv,
+			       struct v4l2r_enc *enc)
 {
 	if (enc->fd >= 0 && enc->streaming) {
 		enum v4l2_buf_type out_type = enc->output_format.type;
@@ -861,6 +917,7 @@ static void enc_stop_and_close(struct v4l2r_enc *enc)
 	if (enc->fd >= 0) {
 		close(enc->fd);
 		enc->fd = -1;
+		atomic_fetch_sub(&drv->encoders[enc->encoder_index].sessions, 1);
 	}
 }
 
@@ -880,19 +937,8 @@ VAStatus v4l2r_enc_create(struct v4l2r_context *ctx,
 
 	v4l2r_ensure_encoders(drv);
 
-	for (unsigned int i = 0; i < drv->nb_encoders; i++) {
-		const struct v4l2r_encoder *e = &drv->encoders[i];
-
-		if (!encoder_supports_profile(e, config->profile))
-			continue;
-		if (!encoder_supports_dims(e, config->profile,
-					   ctx->picture_width,
-					   ctx->picture_height))
-			continue;
-		found = (int)i;
-		break;
-	}
-
+	found = enc_pick_instance(drv, config->profile, ctx->picture_width,
+				  ctx->picture_height, 0);
 	if (found < 0) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_UNSUPPORTED,
 			   "enc-create", 0,
@@ -906,22 +952,33 @@ VAStatus v4l2r_enc_create(struct v4l2r_context *ctx,
 	if (!enc)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
-	enc->fd = open(drv->encoders[found].video_path,
-		       O_RDWR | O_NONBLOCK | O_CLOEXEC);
-	if (enc->fd < 0) {
-		int err = -errno;
+	/* Open the least-loaded capable node; one that fails to open (removed,
+	 * or its engine offline) is skipped for the next one. */
+	for (uint32_t skip = 0; found >= 0;
+	     found = enc_pick_instance(drv, config->profile,
+				       ctx->picture_width,
+				       ctx->picture_height, skip)) {
+		int err = enc_open_instance(drv, enc, (unsigned int)found);
 
-		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+		if (err == 0)
+			break;
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING,
 			   v4l2r_diag_errno_category(err), "enc-open", err,
 			   "failed to open encoder %s: %s",
 			   drv->encoders[found].video_path, strerror(-err));
+		skip |= 1u << found;
+	}
+	if (found < 0) {
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_UNSUPPORTED,
+			   "enc-create", 0,
+			   "no V4L2 encoder for %s at %ux%u could be opened",
+			   vaProfileStr(config->profile),
+			   ctx->picture_width, ctx->picture_height);
 		free(enc);
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 
 	pthread_cond_init(&enc->io_cond, NULL);
-	enc->encoder_index = (unsigned int)found;
-	enc->mplane = drv->encoders[found].mplane;
 	enc->coded_fourcc = coded_fourcc;
 	enc->raw_fourcc = raw_fourcc;
 	enc->rc_mode = config->rc_mode;
@@ -958,6 +1015,8 @@ VAStatus v4l2r_enc_create(struct v4l2r_context *ctx,
 	return VA_STATUS_SUCCESS;
 }
 
+static void enc_clear_pending(struct v4l2r_context *ctx);
+
 void v4l2r_enc_destroy(struct v4l2r_context *ctx)
 {
 	struct v4l2r_enc *enc = ctx->enc;
@@ -965,7 +1024,9 @@ void v4l2r_enc_destroy(struct v4l2r_context *ctx)
 	if (!enc)
 		return;
 
-	enc_stop_and_close(enc);
+	/* STREAMOFF below cancels a frame still queued on the engine. */
+	enc_clear_pending(ctx);
+	enc_stop_and_close(ctx->drv, enc);
 	pthread_cond_destroy(&enc->io_cond);
 	free(enc);
 	ctx->enc = NULL;
@@ -978,6 +1039,8 @@ VAStatus v4l2r_enc_begin_picture(struct v4l2r_context *ctx,
 {
 	struct v4l2r_enc *enc = ctx->enc;
 
+	/* The BeginPicture wrapper collected this context's last frame (one
+	 * frame in flight per context); only a failed session stops this one. */
 	if (enc->failed)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
@@ -1810,24 +1873,17 @@ static int enc_start_session(struct v4l2r_context *ctx,
 	if (ret == 0 || ret != -EBUSY)
 		return ret;
 
-	/* Fail over to another encoder node (e.g. ave0 -> ave1 when ave0 has
-	 * reached AVE_MAX_SESSIONS = 2). */
-	unsigned int orig = enc->encoder_index;
+	/* The node is full (e.g. AVE_MAX_SESSIONS reached by other
+	 * processes): fail over to the next least-loaded capable node. */
+	uint32_t skip = 1u << enc->encoder_index;
+	int i;
 
-	for (unsigned int i = 0; i < drv->nb_encoders; i++) {
-		if (i == orig ||
-		    !encoder_supports_profile(&drv->encoders[i], ctx->profile) ||
-		    !encoder_supports_dims(&drv->encoders[i], ctx->profile,
-					   enc->width, enc->height))
+	while ((i = enc_pick_instance(drv, ctx->profile, enc->width,
+				      enc->height, skip)) >= 0) {
+		skip |= 1u << i;
+		enc_stop_and_close(drv, enc);
+		if (enc_open_instance(drv, enc, (unsigned int)i) < 0)
 			continue;
-
-		enc_stop_and_close(enc);
-		enc->fd = open(drv->encoders[i].video_path,
-			       O_RDWR | O_NONBLOCK | O_CLOEXEC);
-		if (enc->fd < 0)
-			continue;
-		enc->encoder_index = i;
-		enc->mplane = drv->encoders[i].mplane;
 
 		ret = enc_configure_and_start_one(ctx, src_view);
 		if (ret == 0)
@@ -2120,11 +2176,10 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	struct v4l2_buffer cap_buf = {0};
 	struct v4l2_buffer out_buf = {0};
 	unsigned int out_idx = 0, cap_idx = 0;
-	uint32_t coded_off = 0, coded_used = 0;
 	uint64_t timeout_ms, deadline;
 	bool overlap = false;
 	bool io_failed = false;
-	bool hw_completed = false;
+	bool queued = false;
 	int io_ret = 0;
 	VAStatus status = VA_STATUS_SUCCESS;
 
@@ -2402,57 +2457,10 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	timeout_ms = enc->frame_count == 0 ? V4L2R_ENC_FIRST_TIMEOUT_MS :
 					     V4L2R_ENC_FRAME_TIMEOUT_MS;
 	deadline = v4l2r_now_ns() + timeout_ms * 1000000ull;
-
-	/* Dequeue encoded CAPTURE access unit. */
-	memset(&cap_buf, 0, sizeof(cap_buf));
-	memset(cap_planes, 0, sizeof(cap_planes));
-	cap_buf.type = enc->capture_format.type;
-	cap_buf.memory = V4L2_MEMORY_MMAP;
-	if (enc->mplane) {
-		cap_buf.length = 1;
-		cap_buf.m.planes = cap_planes;
-	}
-	io_ret = enc_dequeue_until(enc->fd, &cap_buf, POLLIN, deadline);
-	if (io_ret < 0) {
-		io_failed = true;
-		goto phase3;
-	}
-
-	/* Dequeue OUTPUT buffer (on Apple AVE, ave_deliver() marks src done
-	 * right before dst, so POLLOUT is already ready). */
-	memset(&out_buf, 0, sizeof(out_buf));
-	memset(out_planes, 0, sizeof(out_planes));
-	out_buf.type = enc->output_format.type;
-	out_buf.memory = enc->output_memory;
-	if (enc->mplane) {
-		out_buf.length = 1;
-		out_buf.m.planes = out_planes;
-	}
-	io_ret = enc_dequeue_until(enc->fd, &out_buf, POLLOUT, deadline);
-	if (io_ret < 0) {
-		io_failed = true;
-		goto phase3;
-	}
-
-	if ((cap_buf.flags & V4L2_BUF_FLAG_ERROR) ||
-	    (out_buf.flags & V4L2_BUF_FLAG_ERROR) ||
-	    cap_buf.index >= enc->nb_cap_bufs) {
-		io_ret = -EIO;
-		io_failed = true;
-		goto phase3;
-	}
-
-	coded_off = enc->mplane ? cap_planes[0].data_offset : 0;
-	coded_used = enc->mplane ? cap_planes[0].bytesused : cap_buf.bytesused;
-	if (coded_off > coded_used ||
-	    coded_used > enc->cap_bufs[cap_buf.index].size) {
-		io_ret = -EPROTO;
-		io_failed = true;
-		goto phase3;
-	}
-	hw_completed = true;
+	queued = true;
 
 phase3:
+	/* QBUF took the kernel's own reference on an imported source. */
 	close_dup_fds(dup_fds, nb_dup_fds);
 	v4l2r_api_relock_blocking(drv, overlap);
 
@@ -2472,11 +2480,128 @@ phase3:
 				   (unsigned long long)enc->frame_count,
 				   strerror(-io_ret));
 		}
-		enc_stop_and_close(enc);
+		enc_stop_and_close(drv, enc);
 		status = (need_start && io_ret == -ENOMEM) ?
 			 VA_STATUS_ERROR_ALLOCATION_FAILED :
 			 VA_STATUS_ERROR_OPERATION_FAILED;
-	} else if (hw_completed) {
+	} else if (queued) {
+		/* Return with the frame on the engine. The coded data is
+		 * collected by v4l2r_enc_finish(), so a client can queue frames
+		 * on other contexts meanwhile and they encode in parallel. */
+		struct v4l2r_buffer *coded;
+
+		enc->pending = true;
+		enc->pending_coded_id = coded_buf_id;
+		enc->pending_src_id = src->id;
+		enc->pending_deadline = deadline;
+		pthread_mutex_lock(&drv->mutex);
+		coded = V4L2R_BUFFER(drv, coded_buf_id);
+		if (coded && coded->type == VAEncCodedBufferType) {
+			coded->enc_pending = true;
+			coded->coded_seg.size = 0;
+		}
+		pthread_mutex_unlock(&drv->mutex);
+	}
+
+	enc->io_active = false;
+	pthread_cond_broadcast(&enc->io_cond);
+	pthread_cond_broadcast(&drv->enc_cond);
+	return status;
+}
+
+/* Drop the queued frame's busy marks on its source surface and coded
+ * buffer, and wake the threads waiting for them. */
+static void enc_clear_pending(struct v4l2r_context *ctx)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2r_enc *enc = ctx->enc;
+	struct v4l2r_buffer *coded;
+
+	if (!enc->pending)
+		return;
+	enc->pending = false;
+	pthread_mutex_lock(&drv->mutex);
+	coded = V4L2R_BUFFER(drv, enc->pending_coded_id);
+	if (coded && coded->type == VAEncCodedBufferType &&
+	    coded->context_id == ctx->id)
+		coded->enc_pending = false;
+	pthread_mutex_unlock(&drv->mutex);
+	pthread_cond_broadcast(&drv->enc_cond);
+}
+
+VAStatus v4l2r_enc_finish(struct v4l2r_context *ctx)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2r_enc *enc = ctx->enc;
+	struct v4l2_plane cap_planes[VIDEO_MAX_PLANES] = {0};
+	struct v4l2_plane out_planes[VIDEO_MAX_PLANES] = {0};
+	struct v4l2_buffer cap_buf = {0};
+	struct v4l2_buffer out_buf = {0};
+	uint32_t coded_off = 0, coded_used = 0;
+	VABufferID coded_buf_id;
+	VAStatus status = VA_STATUS_SUCCESS;
+	bool overlap;
+	int io_ret;
+
+	if (!enc || !enc->pending)
+		return VA_STATUS_SUCCESS;
+	coded_buf_id = enc->pending_coded_id;
+
+	/* Blocking dequeue outside api_mutex, as in EndPicture. */
+	enc->io_active = true;
+	overlap = v4l2r_api_unlock_blocking(drv);
+
+	/* Dequeue the encoded CAPTURE access unit. */
+	cap_buf.type = enc->capture_format.type;
+	cap_buf.memory = V4L2_MEMORY_MMAP;
+	if (enc->mplane) {
+		cap_buf.length = 1;
+		cap_buf.m.planes = cap_planes;
+	}
+	io_ret = enc_dequeue_until(enc->fd, &cap_buf, POLLIN,
+				   enc->pending_deadline);
+
+	/* Dequeue the OUTPUT buffer (on Apple AVE, ave_deliver() marks src
+	 * done right before dst, so POLLOUT is already ready). */
+	if (io_ret == 0) {
+		out_buf.type = enc->output_format.type;
+		out_buf.memory = enc->output_memory;
+		if (enc->mplane) {
+			out_buf.length = 1;
+			out_buf.m.planes = out_planes;
+		}
+		io_ret = enc_dequeue_until(enc->fd, &out_buf, POLLOUT,
+					   enc->pending_deadline);
+	}
+
+	if (io_ret == 0 &&
+	    ((cap_buf.flags & V4L2_BUF_FLAG_ERROR) ||
+	     (out_buf.flags & V4L2_BUF_FLAG_ERROR) ||
+	     cap_buf.index >= enc->nb_cap_bufs))
+		io_ret = -EIO;
+
+	if (io_ret == 0) {
+		coded_off = enc->mplane ? cap_planes[0].data_offset : 0;
+		coded_used = enc->mplane ? cap_planes[0].bytesused :
+					   cap_buf.bytesused;
+		if (coded_off > coded_used ||
+		    coded_used > enc->cap_bufs[cap_buf.index].size)
+			io_ret = -EPROTO;
+	}
+
+	v4l2r_api_relock_blocking(drv, overlap);
+
+	if (io_ret < 0) {
+		enc->failed = true;
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+			   v4l2r_diag_errno_category(io_ret),
+			   "enc-frame", io_ret,
+			   "V4L2 encode failed on frame %llu: %s",
+			   (unsigned long long)enc->frame_count,
+			   strerror(-io_ret));
+		enc_stop_and_close(drv, enc);
+		status = VA_STATUS_ERROR_OPERATION_FAILED;
+	} else {
 		struct v4l2r_enc_buf *cb = &enc->cap_bufs[cap_buf.index];
 
 		enc->frame_count++;
@@ -2487,8 +2612,10 @@ phase3:
 		pthread_mutex_lock(&drv->mutex);
 		struct v4l2r_buffer *coded = V4L2R_BUFFER(drv, coded_buf_id);
 
+		/* A buffer without the flag is a later one that reuses the ID
+		 * of the destroyed coded buffer. */
 		if (!coded || coded->type != VAEncCodedBufferType ||
-		    coded->context_id != ctx->id) {
+		    coded->context_id != ctx->id || !coded->enc_pending) {
 			pthread_mutex_unlock(&drv->mutex);
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING,
 				   V4L2R_DIAG_CLIENT, "enc-end", 0,
@@ -2496,6 +2623,7 @@ phase3:
 				   coded_buf_id);
 			status = VA_STATUS_ERROR_INVALID_BUFFER;
 		} else {
+			coded->enc_pending = false;
 			status = enc_store_coded(coded,
 						 (const uint8_t *)cb->addr + coded_off,
 						 coded_used - coded_off);
@@ -2512,7 +2640,105 @@ phase3:
 		}
 	}
 
+	enc_clear_pending(ctx);
 	enc->io_active = false;
 	pthread_cond_broadcast(&enc->io_cond);
+	pthread_cond_broadcast(&drv->enc_cond);
 	return status;
+}
+
+/* A context whose I/O is running on another thread, or which is being
+ * destroyed, cannot be finished here: wait for that thread instead. */
+static bool enc_finish_blocked(const struct v4l2r_context *ctx)
+{
+	return ctx->enc->io_active || ctx->enc->destroying;
+}
+
+/* An encode context with a queued frame reading one of @ids. */
+static struct v4l2r_context *enc_find_reader(struct v4l2r_driver *drv,
+					     const VASurfaceID *ids, int count)
+{
+	struct v4l2r_context *ctx, *found = NULL;
+	unsigned int iter = 0;
+
+	pthread_mutex_lock(&drv->mutex);
+	while (!found && (ctx = v4l2r_handles_next(&drv->contexts, &iter, NULL))) {
+		if (!ctx->enc || !ctx->enc->pending)
+			continue;
+		for (int i = 0; i < count; i++) {
+			if (ctx->enc->pending_src_id == ids[i]) {
+				found = ctx;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&drv->mutex);
+	return found;
+}
+
+VAStatus v4l2r_enc_sync_surfaces(struct v4l2r_driver *drv,
+				 const VASurfaceID *ids, int count)
+{
+	VAStatus result = VA_STATUS_SUCCESS;
+	struct v4l2r_context *ctx;
+
+	if (count <= 0 || !ids)
+		return VA_STATUS_SUCCESS;
+	/* Re-scan after every wait or collection: both drop api_mutex. */
+	while ((ctx = enc_find_reader(drv, ids, count))) {
+		if (enc_finish_blocked(ctx)) {
+			v4l2r_api_cond_wait(drv, &drv->enc_cond);
+			continue;
+		}
+		VAStatus status = v4l2r_enc_finish(ctx);
+
+		if (result == VA_STATUS_SUCCESS)
+			result = status;
+	}
+	return result;
+}
+
+void v4l2r_enc_sync_context(struct v4l2r_driver *drv, VAContextID id)
+{
+	struct v4l2r_context *ctx = V4L2R_CONTEXT_GET(drv, id);
+
+	/* With its I/O running elsewhere, BeginPicture fails on io_active. */
+	if (ctx && ctx->enc && ctx->enc->pending && !enc_finish_blocked(ctx))
+		(void)v4l2r_enc_finish(ctx);
+}
+
+void v4l2r_enc_sync_begin(struct v4l2r_driver *drv, VAContextID context,
+			  VASurfaceID target)
+{
+	struct v4l2r_context *ctx = V4L2R_CONTEXT_GET(drv, context);
+
+	if (!ctx)
+		return;
+	/* An encode context only reads its source, so other encodes of the
+	 * same surface may continue; a decode or VPP target is written. */
+	if (ctx->enc)
+		v4l2r_enc_sync_context(drv, context);
+	else
+		(void)v4l2r_enc_sync_surfaces(drv, &target, 1);
+}
+
+VAStatus v4l2r_enc_sync_coded(struct v4l2r_driver *drv, VABufferID id)
+{
+	for (;;) {
+		struct v4l2r_context *ctx = NULL;
+		struct v4l2r_buffer *buf;
+
+		pthread_mutex_lock(&drv->mutex);
+		buf = V4L2R_BUFFER(drv, id);
+		if (buf && buf->enc_pending)
+			ctx = V4L2R_CONTEXT(drv, buf->context_id);
+		pthread_mutex_unlock(&drv->mutex);
+
+		if (!ctx || !ctx->enc || !ctx->enc->pending ||
+		    ctx->enc->pending_coded_id != id)
+			return VA_STATUS_SUCCESS;
+		if (!enc_finish_blocked(ctx))
+			return v4l2r_enc_finish(ctx);
+		v4l2r_api_cond_wait(drv, &drv->enc_cond);
+	}
 }

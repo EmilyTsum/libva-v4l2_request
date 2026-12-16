@@ -353,7 +353,9 @@ if have_ave_offline_suite
                 '-Wl,--wrap=access', '-Wl,--wrap=clock_gettime'])
   foreach case : ['discovery', 'h264-vbr', 'h264-open-gop-filler',
                   'hevc-main-cqp', 'hevc-main10-p010',
-                  'dmabuf-import', 'multi-ave-failover', 'error-paths',
+                  'dmabuf-import', 'multi-ave-failover', 'multi-ave-spread',
+                  'async-two-sessions', 'async-teardown-race',
+                  'error-paths',
                   '1080p-crop', 'limits', 'modifiers-prime', 'rc-qp',
                   'concurrency-uaf']
     test('ave-encode-' + case, ave_encode, args: [case], timeout: 15)

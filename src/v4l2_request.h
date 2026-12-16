@@ -425,6 +425,11 @@ struct v4l2r_buffer {
 	bool derived;
 	/* Image storage has a fixed layout and is released by DestroyImage. */
 	bool image_owned;
+	/* A coded buffer whose frame is queued but not yet collected, so
+	 * MapBuffer must finish it first. The frame is stored only into the
+	 * buffer that still carries the flag, never into a later buffer that
+	 * reuses a destroyed one's ID. Protected by drv->mutex. */
+	bool enc_pending;
 };
 
 struct v4l2r_image {
@@ -693,6 +698,10 @@ struct v4l2r_encoder {
 	bool has_prioritize_speed;
 	struct v4l2r_dimensions h264_dims;
 	struct v4l2r_dimensions hevc_dims;
+	/* Encode contexts of this display holding a file descriptor on this
+	 * node. New contexts go to the least-loaded capable node, so
+	 * concurrent sessions run on separate engines. */
+	_Atomic unsigned int sessions;
 };
 
 struct v4l2r_enc_buf {
@@ -755,6 +764,15 @@ struct v4l2r_enc {
 	struct v4l2r_enc_buf dmabuf_bounce;
 	uint64_t frame_count;
 
+	/* The frame EndPicture queued, collected by v4l2r_enc_finish(). Its
+	 * source is kept by ID, never by pointer: the surface may be looked
+	 * up again only by a caller that holds api_mutex throughout.
+	 * Protected by api_mutex. */
+	bool pending;
+	VABufferID pending_coded_id;
+	VASurfaceID pending_src_id;
+	uint64_t pending_deadline;
+
 	/* Per-picture state between BeginPicture and EndPicture. */
 	struct v4l2r_surface *src_surface;
 	VABufferID coded_buf_id;
@@ -775,6 +793,9 @@ struct v4l2r_driver {
 	pthread_mutex_t mutex;
 	/* Serialize context/surface entrypoints against context teardown. */
 	pthread_mutex_t api_mutex;
+	/* Broadcast under api_mutex whenever an encode context's V4L2 I/O
+	 * ends or its queued frame is collected or dropped. */
+	pthread_cond_t enc_cond;
 
 	struct v4l2r_decoder decoders[V4L2R_MAX_DECODERS];
 	unsigned int nb_decoders;
@@ -1091,6 +1112,25 @@ VAStatus v4l2r_enc_begin_picture(struct v4l2r_context *ctx,
 VAStatus v4l2r_enc_render_buffer(struct v4l2r_context *ctx,
 				 struct v4l2r_buffer *buf);
 VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx);
+/*
+ * Collecting a queued encode frame drops api_mutex during the V4L2 dequeue,
+ * so these take IDs and are called before the caller looks up any object:
+ * the api_mutex wrappers (api.c) run them first. Each returns with
+ * api_mutex held and nothing left to collect.
+ */
+/* Collect every queued frame that reads one of @ids. Returns the first
+ * failed collection's status. */
+VAStatus v4l2r_enc_sync_surfaces(struct v4l2r_driver *drv,
+				 const VASurfaceID *ids, int count);
+/* Collect the frame encode context @id queued, unless its I/O is running
+ * on another thread. */
+void v4l2r_enc_sync_context(struct v4l2r_driver *drv, VAContextID id);
+/* Collect the frame that writes coded buffer @id. */
+VAStatus v4l2r_enc_sync_coded(struct v4l2r_driver *drv, VABufferID id);
+/* BeginPicture: collect the encode context's own last frame, or for a
+ * decode or VPP target, the frames still reading the target. */
+void v4l2r_enc_sync_begin(struct v4l2r_driver *drv, VAContextID context,
+			  VASurfaceID target);
 
 VAStatus v4l2r_QueryVideoProcFilters(VADriverContextP va_ctx,
 				     VAContextID context_id,
