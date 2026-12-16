@@ -450,15 +450,6 @@ VAStatus v4l2r_SyncSurface(VADriverContextP va_ctx, VASurfaceID render_target)
 	if (!surface)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 
-	/* Report a failed encode of this surface to the client waiting for
-	 * it, as a failed decode is. */
-	if (surface->enc_pending) {
-		VAStatus status = v4l2r_enc_sync_surface(surface);
-
-		if (status != VA_STATUS_SUCCESS)
-			return status;
-	}
-
 	return v4l2r_surface_ready(surface);
 }
 
@@ -475,11 +466,6 @@ VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 	surface = V4L2R_SURFACE_GET(drv, render_target);
 	if (!surface)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
-
-	/* Nothing else collects a queued encode, so a client polling here
-	 * would wait forever: collect it now. */
-	if (surface->enc_pending)
-		(void)v4l2r_enc_sync_surface(surface);
 
 	/* A frame held back for reordering reports rendering until submitted. */
 	if (surface->ctx && surface->ctx->in_picture &&
@@ -645,10 +631,6 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
 {
 	VAStatus status;
 
-	/* An encode engine may still be reading the surface. Its result
-	 * belongs to the coded buffer; the pixels are usable either way. */
-	if (surface->enc_pending)
-		(void)v4l2r_enc_sync_surface(surface);
 
 	/* BeginPicture reserves the target before there is a queued request to
 	 * wait on. Reading/exporting it now would expose old or partial pixels. */

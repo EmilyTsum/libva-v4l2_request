@@ -1039,11 +1039,8 @@ VAStatus v4l2r_enc_begin_picture(struct v4l2r_context *ctx,
 {
 	struct v4l2r_enc *enc = ctx->enc;
 
-	/* One frame in flight per context: collect the last one first. Its
-	 * status was for its own coded buffer; only a failed session stops
-	 * this frame. */
-	if (enc->pending)
-		(void)v4l2r_enc_finish(ctx);
+	/* The BeginPicture wrapper collected this context's last frame (one
+	 * frame in flight per context); only a failed session stops this one. */
 	if (enc->failed)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
@@ -2495,9 +2492,8 @@ phase3:
 
 		enc->pending = true;
 		enc->pending_coded_id = coded_buf_id;
-		enc->pending_src = src;
+		enc->pending_src_id = src->id;
 		enc->pending_deadline = deadline;
-		src->enc_pending = ctx;
 		pthread_mutex_lock(&drv->mutex);
 		coded = V4L2R_BUFFER(drv, coded_buf_id);
 		if (coded && coded->type == VAEncCodedBufferType) {
@@ -2524,12 +2520,10 @@ static void enc_clear_pending(struct v4l2r_context *ctx)
 	if (!enc->pending)
 		return;
 	enc->pending = false;
-	if (enc->pending_src && enc->pending_src->enc_pending == ctx)
-		enc->pending_src->enc_pending = NULL;
-	enc->pending_src = NULL;
 	pthread_mutex_lock(&drv->mutex);
 	coded = V4L2R_BUFFER(drv, enc->pending_coded_id);
-	if (coded && coded->type == VAEncCodedBufferType)
+	if (coded && coded->type == VAEncCodedBufferType &&
+	    coded->context_id == ctx->id)
 		coded->enc_pending = false;
 	pthread_mutex_unlock(&drv->mutex);
 	pthread_cond_broadcast(&drv->enc_cond);
@@ -2596,7 +2590,6 @@ VAStatus v4l2r_enc_finish(struct v4l2r_context *ctx)
 	}
 
 	v4l2r_api_relock_blocking(drv, overlap);
-	enc_clear_pending(ctx);
 
 	if (io_ret < 0) {
 		enc->failed = true;
@@ -2619,8 +2612,10 @@ VAStatus v4l2r_enc_finish(struct v4l2r_context *ctx)
 		pthread_mutex_lock(&drv->mutex);
 		struct v4l2r_buffer *coded = V4L2R_BUFFER(drv, coded_buf_id);
 
+		/* A buffer without the flag is a later one that reuses the ID
+		 * of the destroyed coded buffer. */
 		if (!coded || coded->type != VAEncCodedBufferType ||
-		    coded->context_id != ctx->id) {
+		    coded->context_id != ctx->id || !coded->enc_pending) {
 			pthread_mutex_unlock(&drv->mutex);
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING,
 				   V4L2R_DIAG_CLIENT, "enc-end", 0,
@@ -2628,6 +2623,7 @@ VAStatus v4l2r_enc_finish(struct v4l2r_context *ctx)
 				   coded_buf_id);
 			status = VA_STATUS_ERROR_INVALID_BUFFER;
 		} else {
+			coded->enc_pending = false;
 			status = enc_store_coded(coded,
 						 (const uint8_t *)cb->addr + coded_off,
 						 coded_used - coded_off);
@@ -2644,6 +2640,7 @@ VAStatus v4l2r_enc_finish(struct v4l2r_context *ctx)
 		}
 	}
 
+	enc_clear_pending(ctx);
 	enc->io_active = false;
 	pthread_cond_broadcast(&enc->io_cond);
 	pthread_cond_broadcast(&drv->enc_cond);
@@ -2657,16 +2654,72 @@ static bool enc_finish_blocked(const struct v4l2r_context *ctx)
 	return ctx->enc->io_active || ctx->enc->destroying;
 }
 
-VAStatus v4l2r_enc_sync_surface(struct v4l2r_surface *surface)
+/* An encode context with a queued frame reading one of @ids. */
+static struct v4l2r_context *enc_find_reader(struct v4l2r_driver *drv,
+					     const VASurfaceID *ids, int count)
 {
+	struct v4l2r_context *ctx, *found = NULL;
+	unsigned int iter = 0;
+
+	pthread_mutex_lock(&drv->mutex);
+	while (!found && (ctx = v4l2r_handles_next(&drv->contexts, &iter, NULL))) {
+		if (!ctx->enc || !ctx->enc->pending)
+			continue;
+		for (int i = 0; i < count; i++) {
+			if (ctx->enc->pending_src_id == ids[i]) {
+				found = ctx;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&drv->mutex);
+	return found;
+}
+
+VAStatus v4l2r_enc_sync_surfaces(struct v4l2r_driver *drv,
+				 const VASurfaceID *ids, int count)
+{
+	VAStatus result = VA_STATUS_SUCCESS;
 	struct v4l2r_context *ctx;
 
-	while ((ctx = surface->enc_pending)) {
-		if (!enc_finish_blocked(ctx))
-			return v4l2r_enc_finish(ctx);
-		v4l2r_api_cond_wait(ctx->drv, &ctx->drv->enc_cond);
+	if (count <= 0 || !ids)
+		return VA_STATUS_SUCCESS;
+	/* Re-scan after every wait or collection: both drop api_mutex. */
+	while ((ctx = enc_find_reader(drv, ids, count))) {
+		if (enc_finish_blocked(ctx)) {
+			v4l2r_api_cond_wait(drv, &drv->enc_cond);
+			continue;
+		}
+		VAStatus status = v4l2r_enc_finish(ctx);
+
+		if (result == VA_STATUS_SUCCESS)
+			result = status;
 	}
-	return VA_STATUS_SUCCESS;
+	return result;
+}
+
+void v4l2r_enc_sync_context(struct v4l2r_driver *drv, VAContextID id)
+{
+	struct v4l2r_context *ctx = V4L2R_CONTEXT_GET(drv, id);
+
+	/* With its I/O running elsewhere, BeginPicture fails on io_active. */
+	if (ctx && ctx->enc && ctx->enc->pending && !enc_finish_blocked(ctx))
+		(void)v4l2r_enc_finish(ctx);
+}
+
+void v4l2r_enc_sync_begin(struct v4l2r_driver *drv, VAContextID context,
+			  VASurfaceID target)
+{
+	struct v4l2r_context *ctx = V4L2R_CONTEXT_GET(drv, context);
+
+	if (!ctx)
+		return;
+	/* An encode context only reads its source, so other encodes of the
+	 * same surface may continue; a decode or VPP target is written. */
+	if (ctx->enc)
+		v4l2r_enc_sync_context(drv, context);
+	else
+		(void)v4l2r_enc_sync_surfaces(drv, &target, 1);
 }
 
 VAStatus v4l2r_enc_sync_coded(struct v4l2r_driver *drv, VABufferID id)

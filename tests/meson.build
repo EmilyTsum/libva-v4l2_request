@@ -354,7 +354,7 @@ if have_ave_offline_suite
   foreach case : ['discovery', 'h264-vbr', 'h264-open-gop-filler',
                   'hevc-main-cqp', 'hevc-main10-p010',
                   'dmabuf-import', 'multi-ave-failover', 'multi-ave-spread',
-                  'async-two-sessions',
+                  'async-two-sessions', 'async-teardown-race',
                   'error-paths',
                   '1080p-crop', 'limits', 'modifiers-prime', 'rc-qp',
                   'concurrency-uaf']

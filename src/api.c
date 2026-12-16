@@ -12,7 +12,11 @@
  */
 #include "v4l2_request.h"
 
-#define LOCKED(name, params, args) \
+/* @pre runs first under api_mutex, before the entrypoint looks up any
+ * object: collecting a queued encode frame drops api_mutex, so it must
+ * not happen while a looked-up pointer is held. A failed @pre is the
+ * entrypoint's result. */
+#define LOCKED_PRE(name, params, args, pre) \
 static VAStatus locked_##name params \
 { \
 	struct v4l2r_driver *drv = v4l2r_driver(va); \
@@ -22,34 +26,54 @@ static VAStatus locked_##name params \
 	pthread_mutex_lock(&drv->api_mutex); \
 	if (overlap) \
 		v4l2r_overlap_locked_enter(); \
-	result = v4l2r_##name args; \
+	result = (pre); \
+	if (result == VA_STATUS_SUCCESS) \
+		result = v4l2r_##name args; \
 	if (overlap) \
 		v4l2r_overlap_locked_exit(); \
 	pthread_mutex_unlock(&drv->api_mutex); \
 	return result; \
 }
 
+#define LOCKED(name, params, args) \
+	LOCKED_PRE(name, params, args, VA_STATUS_SUCCESS)
+
+/* Wait for any queued encode reading the surface; its result belongs to
+ * the coded buffer, and the surface is usable either way. */
+#define ENC_READERS(id) \
+	((void)v4l2r_enc_sync_surfaces(drv, &(id), 1), VA_STATUS_SUCCESS)
+
 LOCKED(CreateContext, (VADriverContextP va, VAConfigID config, int w, int h,
     int flags, VASurfaceID *targets, int n, VAContextID *id),
     (va, config, w, h, flags, targets, n, id))
 LOCKED(DestroyContext, (VADriverContextP va, VAContextID id), (va, id))
-LOCKED(DestroySurfaces, (VADriverContextP va, VASurfaceID *ids, int n), (va, ids, n))
-LOCKED(BeginPicture, (VADriverContextP va, VAContextID id, VASurfaceID surface), (va, id, surface))
+LOCKED_PRE(DestroySurfaces, (VADriverContextP va, VASurfaceID *ids, int n), (va, ids, n),
+    ((void)v4l2r_enc_sync_surfaces(drv, ids, n), VA_STATUS_SUCCESS))
+LOCKED_PRE(BeginPicture, (VADriverContextP va, VAContextID id, VASurfaceID surface), (va, id, surface),
+    (v4l2r_enc_sync_begin(drv, id, surface), VA_STATUS_SUCCESS))
 LOCKED(RenderPicture, (VADriverContextP va, VAContextID id, VABufferID *buffers, int n),
     (va, id, buffers, n))
 LOCKED(EndPicture, (VADriverContextP va, VAContextID id), (va, id))
-LOCKED(SyncSurface, (VADriverContextP va, VASurfaceID id), (va, id))
-LOCKED(QuerySurfaceStatus, (VADriverContextP va, VASurfaceID id, VASurfaceStatus *status),
-    (va, id, status))
-LOCKED(ExportSurfaceHandle, (VADriverContextP va, VASurfaceID id, uint32_t type,
-    uint32_t flags, void *desc), (va, id, type, flags, desc))
-LOCKED(DeriveImage, (VADriverContextP va, VASurfaceID id, VAImage *image), (va, id, image))
-LOCKED(GetImage, (VADriverContextP va, VASurfaceID id, int x, int y,
-    unsigned int w, unsigned int h, VAImageID image), (va, id, x, y, w, h, image))
-LOCKED(PutImage, (VADriverContextP va, VASurfaceID id, VAImageID image,
+/* A failed encode of the surface is reported to the client waiting for it,
+ * as a failed decode is. */
+LOCKED_PRE(SyncSurface, (VADriverContextP va, VASurfaceID id), (va, id),
+    v4l2r_enc_sync_surfaces(drv, &id, 1))
+LOCKED_PRE(QuerySurfaceStatus, (VADriverContextP va, VASurfaceID id, VASurfaceStatus *status),
+    (va, id, status),
+    ENC_READERS(id))
+LOCKED_PRE(ExportSurfaceHandle, (VADriverContextP va, VASurfaceID id, uint32_t type,
+    uint32_t flags, void *desc), (va, id, type, flags, desc),
+    ENC_READERS(id))
+LOCKED_PRE(DeriveImage, (VADriverContextP va, VASurfaceID id, VAImage *image), (va, id, image),
+    ENC_READERS(id))
+LOCKED_PRE(GetImage, (VADriverContextP va, VASurfaceID id, int x, int y,
+    unsigned int w, unsigned int h, VAImageID image), (va, id, x, y, w, h, image),
+    ENC_READERS(id))
+LOCKED_PRE(PutImage, (VADriverContextP va, VASurfaceID id, VAImageID image,
     int sx, int sy, unsigned int sw, unsigned int sh,
     int dx, int dy, unsigned int dw, unsigned int dh),
-    (va, id, image, sx, sy, sw, sh, dx, dy, dw, dh))
+    (va, id, image, sx, sy, sw, sh, dx, dy, dw, dh),
+    ENC_READERS(id))
 
 void v4l2r_lock_surface_api(struct VADriverVTable *vtable)
 {

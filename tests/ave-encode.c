@@ -2294,6 +2294,33 @@ static void test_async_two_sessions(void)
 	check_coded(cb, 0xa3, 0xb4);
 	assert(g_vt.vaDestroyBuffer(&g_va, pb) == VA_STATUS_SUCCESS);
 
+	/* Two contexts may read one source at once: neither waits for the
+	 * other, and SyncSurface on the source collects both. */
+	queue_h264_frame(a, surf[1], ca, &pa);
+	queue_h264_frame(b, surf[1], cb, &pb);
+	assert(frames_in_flight == 2);
+	assert(g_vt.vaSyncSurface(&g_va, surf[1]) == VA_STATUS_SUCCESS);
+	assert(frames_in_flight == 0);
+	check_coded(ca, 0x55, 0x66);
+	check_coded(cb, 0x55, 0x66);
+	assert(g_vt.vaDestroyBuffer(&g_va, pa) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, pb) == VA_STATUS_SUCCESS);
+
+	/* A coded buffer destroyed with its frame queued: a new buffer that
+	 * reuses its ID must not receive that frame. */
+	VABufferID doomed = cb;
+	queue_h264_frame(b, surf[1], doomed, &pb);
+	assert(g_vt.vaDestroyBuffer(&g_va, doomed) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, b, VAEncCodedBufferType, 65536, 1, NULL, &cb) == VA_STATUS_SUCCESS);
+	assert(cb == doomed);	/* handles reuse the lowest free slot */
+	assert(g_vt.vaQuerySurfaceStatus(&g_va, surf[1], &st) == VA_STATUS_SUCCESS);
+	assert(frames_in_flight == 0);
+	VACodedBufferSegment *fresh = NULL;
+	assert(g_vt.vaMapBuffer(&g_va, cb, (void **)&fresh) == VA_STATUS_SUCCESS);
+	assert(fresh->size == 0);
+	assert(g_vt.vaUnmapBuffer(&g_va, cb) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, pb) == VA_STATUS_SUCCESS);
+
 	/* Destroying a context drops a frame nobody collected. */
 	queue_h264_frame(b, surf[1], cb, &pb);
 	assert(g_vt.vaDestroyContext(&g_va, b) == VA_STATUS_SUCCESS);
@@ -3227,6 +3254,88 @@ static void test_concurrency_uaf(void)
 	assert_no_leaks();
 }
 
+struct sync_thread_args {
+	VASurfaceID surf;
+	VAStatus status;
+};
+
+static void *sync_surface_thread(void *arg)
+{
+	struct sync_thread_args *a = arg;
+
+	a->status = g_vt.vaSyncSurface(&g_va, a->surf);
+	return NULL;
+}
+
+static void *destroy_surface_thread(void *arg)
+{
+	struct sync_thread_args *a = arg;
+
+	a->status = g_vt.vaDestroySurfaces(&g_va, &a->surf, 1);
+	return NULL;
+}
+
+/* While one thread collects a frame (blocked in poll() with api_mutex
+ * dropped), another waits on the same source and a third destroys it.
+ * Nothing may touch the freed surface (run under ASan). */
+static void test_async_teardown_race(void)
+{
+	init_ave_driver();
+
+	VAConfigID cfg;
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264Main, VAEntrypointEncSlice,
+				   NULL, 0, &cfg) == VA_STATUS_SUCCESS);
+	VASurfaceID surf;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, 640, 360,
+				      &surf, 1, NULL, 0) == VA_STATUS_SUCCESS);
+	fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360, 0xd1, 0xe2);
+	VAContextID ctx = spread_create(cfg, &surf);
+	VABufferID coded, pic;
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType, 65536, 1, NULL, &coded) == VA_STATUS_SUCCESS);
+
+	pthread_mutex_lock(&mock_lock);
+	poll_hold_engine[0] = true;
+	pthread_mutex_unlock(&mock_lock);
+	queue_h264_frame(ctx, surf, coded, &pic);
+
+	struct sync_thread_args collector = { .surf = surf };
+	struct sync_thread_args waiter = { .surf = surf };
+	struct sync_thread_args destroyer = { .surf = surf };
+	pthread_t tc, tw, td;
+
+	assert(pthread_create(&tc, NULL, sync_surface_thread, &collector) == 0);
+	pthread_mutex_lock(&mock_lock);
+	while (poll_waiting_count < 1)
+		pthread_cond_wait(&mock_cond, &mock_lock);
+	pthread_mutex_unlock(&mock_lock);
+	assert(pthread_create(&tw, NULL, sync_surface_thread, &waiter) == 0);
+	assert(pthread_create(&td, NULL, destroy_surface_thread, &destroyer) == 0);
+	usleep(10000);
+
+	pthread_mutex_lock(&mock_lock);
+	poll_hold_engine[0] = false;
+	pthread_cond_broadcast(&mock_cond);
+	pthread_mutex_unlock(&mock_lock);
+	assert(pthread_join(tc, NULL) == 0);
+	assert(pthread_join(tw, NULL) == 0);
+	assert(pthread_join(td, NULL) == 0);
+
+	assert(destroyer.status == VA_STATUS_SUCCESS);
+	assert(collector.status == VA_STATUS_SUCCESS ||
+	       collector.status == VA_STATUS_ERROR_INVALID_SURFACE);
+	assert(waiter.status == VA_STATUS_SUCCESS ||
+	       waiter.status == VA_STATUS_ERROR_INVALID_SURFACE);
+	assert(frames_in_flight == 0);
+	check_coded(coded, 0xd1, 0xe2);
+
+	assert(g_vt.vaDestroyBuffer(&g_va, pic) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, coded) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+	term_ave_driver();
+	assert_no_leaks();
+}
+
 int main(int argc, char **argv)
 {
 	struct rlimit core = { 0, 0 };
@@ -3253,6 +3362,8 @@ int main(int argc, char **argv)
 		test_multi_ave_spread();
 	else if (!strcmp(t, "async-two-sessions"))
 		test_async_two_sessions();
+	else if (!strcmp(t, "async-teardown-race"))
+		test_async_teardown_race();
 	else if (!strcmp(t, "error-paths"))
 		test_error_paths();
 	else if (!strcmp(t, "1080p-crop"))
