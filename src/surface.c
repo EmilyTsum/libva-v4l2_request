@@ -652,11 +652,13 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
 	if (!surface->ctx || surface->capture_index < 0)
 		return surface->decode_status;
 
-	uint64_t t0 = v4l2r_now_ns();
+	bool trace = v4l2r_trace_enabled();
+	uint64_t t0 = trace ? v4l2r_now_ns() : 0;
 	status = v4l2r_sync_capture(surface->ctx, surface->capture_index);
-	v4l2r_trace("export sync (surface 0x%08x buf #%d): %.2f ms\n",
-		    surface->id, surface->capture_index,
-		    (v4l2r_now_ns() - t0) / 1e6);
+	if (trace)
+		v4l2r_trace("export sync (surface 0x%08x buf #%d): %.2f ms\n",
+			    surface->id, surface->capture_index,
+			    (v4l2r_now_ns() - t0) / 1e6);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 	if (surface->decode_status != VA_STATUS_SUCCESS)
