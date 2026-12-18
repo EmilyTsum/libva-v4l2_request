@@ -44,7 +44,8 @@ foreach case : ['control', 'capture-queue', 'request-queue', 'dequeue-error', 'p
                 'sweep-export-pair', 'sweep-attach-pair', 'sweep-preserve-pair',
                 'dequeue-index', 'converter-index', 'converter-source-index',
                 'converter-stale-ready', 'converter-eintr', 'converter-eagain',
-                'converter-source-eagain', 'sweep-export-probes', 'sweep-vpp-stride',
+                'converter-source-eagain', 'sweep-export-probes', 'sweep-vpp-stride', 'sweep-vpp-border',
+                'sweep-vpp-reduce', 'sweep-vpp-expand', 'sweep-vpp-odd-compose',
                 'rollback-error', 'poll-interrupt-deadline']
   test('failure-' + case, failure_cleanup, args: [case], timeout: 15,
     env: case in linear_export_failures ? linear_export_env : {})

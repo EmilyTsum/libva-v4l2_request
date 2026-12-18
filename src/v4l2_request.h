@@ -1071,11 +1071,15 @@ struct v4l2r_vpp {
 	/* The scaler rejects control and selection changes while streaming. */
 	uint32_t applied_rotation, applied_mirror;
 	VARectangle applied_src_region, applied_dst_region;
+	VARectangle effective_dst_region; /* returned by S_SELECTION */
 
 	/* Pipeline parameters of the picture being assembled. */
 	struct v4l2r_surface *src_surface;
 	VARectangle src_region;
 	VARectangle dst_region;
+	uint32_t background;
+	uint8_t bg_yuv[3];
+	uint8_t range_target;
 	uint32_t rotation;		/* VA_ROTATION_* */
 	uint32_t mirror;		/* VA_MIRROR_* mask */
 	bool have_params;
