@@ -1208,6 +1208,12 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 	}
 
+	/* Drop an unmapped backing created solely by a pre-decode
+	 * vaDeriveImage() + vaDestroyImage() probe (e.g. FFmpeg/mpv
+	 * vaapi_frames_init) so it does not pin DMABUF mode or block
+	 * Apple Interchange (AX12/AX03) CAPTURE negotiation. */
+	v4l2r_surface_drop_derive_probe(ctx->drv, surface);
+
 	if (starting) {
 		ret = select_capture_format(ctx, surface);
 		if (ret < 0) {

@@ -308,6 +308,10 @@ struct v4l2r_surface_backing {
 	bool imported;
 	/* Early-exported linear storage must survive a change of AV1 role. */
 	bool av1_display;
+	/* True when allocated on demand by vaDeriveImage() and not yet mapped
+	 * or written; released if the surface is later bound for decode or
+	 * exported. Protected by drv->mutex. */
+	bool derive_probe;
 };
 
 struct v4l2r_surface {
@@ -375,6 +379,10 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 			    struct v4l2r_surface *surface, bool need_maps,
 			    struct v4l2r_frame_view *view);
 void v4l2r_surface_free_backing(struct v4l2r_surface *surface);
+void v4l2r_surface_clear_derive_probe(struct v4l2r_driver *drv,
+				      struct v4l2r_surface *surface);
+void v4l2r_surface_drop_derive_probe(struct v4l2r_driver *drv,
+				     struct v4l2r_surface *surface);
 bool v4l2r_backing_matches_format(const struct v4l2r_context *ctx,
 				  const struct v4l2_format *fmt,
 				  const struct v4l2r_surface_backing *backing);
@@ -430,6 +438,8 @@ struct v4l2r_buffer {
 	VACodedBufferSegment coded_seg;
 	/* Derived images own a dma-buf mapping, released with munmap(). */
 	bool derived;
+	/* Source surface for a live derived image buffer; protected by drv->mutex. */
+	struct v4l2r_surface *derived_surface;
 	/* Image storage has a fixed layout and is released by DestroyImage. */
 	bool image_owned;
 	/* A coded buffer whose frame is queued but not yet collected, so
