@@ -303,6 +303,13 @@ static bool capture_monochrome(struct v4l2r_context *ctx,
  * sequence-level superres flag, so v4l2r_decode() sets it in the sequence
  * control from the first picture before the first bind.
  */
+/* See v4l2r_av1_keeps_linear(). */
+static bool capture_av1_linear(struct v4l2r_context *ctx)
+{
+	return ctx->codec && ctx->codec->pixelformat == V4L2_PIX_FMT_AV1_FRAME &&
+	       v4l2r_av1_keeps_linear(ctx->picture_width, ctx->picture_height);
+}
+
 static bool capture_av1_superres(struct v4l2r_context *ctx)
 {
 #if HAVE_V4L2_CTRL_AV1
@@ -464,6 +471,8 @@ static int select_capture_format(struct v4l2r_context *ctx,
 			reason = "monochrome picture";
 		else if (capture_av1_superres(ctx))
 			reason = "AV1 superres";
+		else if (!surface->backing && capture_av1_linear(ctx))
+			reason = "AV1 frame size may change in the sequence";
 		else if (!v4l2r_capture_offers(ctx->video_fd, type, twin))
 			reason = "not offered";
 		else if (set_format(ctx, type, twin, width, height, 0) < 0 ||

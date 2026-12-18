@@ -1795,9 +1795,32 @@ static VAStatus fgs_cpu_fallback_copy(struct v4l2r_context *ctx,
 	if (status != VA_STATUS_SUCCESS)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
+	/* A vaDeriveImage() probe (FFmpeg tests one on an unused pool
+	 * surface) leaves linear backing that cannot take an Interchange
+	 * copy; the scaler path replaces it, do the same here. */
+	if (src_view.info && src_view.info->interchange)
+		v4l2r_surface_drop_derive_probe(ctx->drv, dst);
+
 	status = v4l2r_surface_view(ctx->drv, dst, true, &dst_view);
 	if (status != VA_STATUS_SUCCESS)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	/* Interchange is compressed: only a byte copy between identical
+	 * layouts keeps it valid. This is the clean frame the scaler copy
+	 * would have written; it is what frames past the scaler's size limit
+	 * (MSR23: 4096 a side and 3840x2160 pixels, so DCI 4K and 8K) get
+	 * when the pool keeps Interchange. */
+	if (src_view.info && src_view.info->interchange) {
+		uint64_t size;
+
+		if (!v4l2r_interchange_views_match(&src_view, &dst_view, &size))
+			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+		if (!src_view.map[0] || !dst_view.map[0])
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		if (dst_view.map[0] != src_view.map[0])
+			memcpy(dst_view.map[0], src_view.map[0], size);
+		return VA_STATUS_SUCCESS;
+	}
 
 	if (src_view.pixelformat != dst_view.pixelformat ||
 	    src_view.width != dst_view.width ||
@@ -1843,6 +1866,51 @@ static VAStatus fgs_cpu_fallback_copy(struct v4l2r_context *ctx,
  * VA_STATUS_ERROR_SURFACE_BUSY without clearing p->active if hardware
  * submission or reconfiguration would wait. When allow_cpu_fallback is
  * false, defers CPU fallback copy as well. */
+/*
+ * Pick the scaler destination format for a film grain (or clean copy) job.
+ *
+ * A display surface may already hold Apple Interchange (AX12/AX03): an
+ * imported or exported Interchange pool, which clients may export before
+ * the first picture signals grain. When the scaler writes Interchange the
+ * job lands in that same layout: no linear twin, no reallocation under an
+ * exported descriptor. (AV1 pools up to 4K are linear, see
+ * v4l2r_av1_keeps_linear().)
+ * A surface that already has linear backing keeps NV12/P010; older scalers
+ * that only read Interchange keep the linear destination too.
+ */
+static uint32_t fgs_dst_pixfmt(struct v4l2r_driver *drv,
+			       const struct v4l2r_frame_view *src,
+			       const struct v4l2r_surface *dst)
+{
+	const struct v4l2r_format_info *src_info = src->info;
+	bool tenbit = src->pixelformat == V4L2_PIX_FMT_APPLE_AX03 ||
+		      src->pixelformat == V4L2_PIX_FMT_P010 ||
+		      (src_info && src_info->bit_depth > 8);
+	uint32_t interchange = tenbit ? V4L2_PIX_FMT_APPLE_AX03 :
+					V4L2_PIX_FMT_APPLE_AX12;
+	uint32_t linear = V4L2_PIX_FMT_NV12;
+
+#if HAVE_V4L2_PIX_FMT_P010
+	if (tenbit)
+		linear = V4L2_PIX_FMT_P010;
+#endif
+
+	if (dst->backing) {
+		uint32_t have = dst->backing->pixelformat;
+
+		if (have == interchange && v4l2r_converter_writes(drv, have))
+			return have;
+		return linear;
+	}
+
+	if (src_info && src_info->interchange &&
+	    src->pixelformat == interchange &&
+	    v4l2r_converter_writes(drv, interchange))
+		return interchange;
+
+	return linear;
+}
+
 static VAStatus fgs_execute_pending_locked(struct v4l2r_context *ctx,
 					   struct v4l2r_fgs *fgs,
 					   struct v4l2r_fgs_pending *p,
@@ -1907,12 +1975,7 @@ static VAStatus fgs_execute_pending_locked(struct v4l2r_context *ctx,
 		v4l2r_context_release_capture(ctx, dst->capture_index);
 	}
 
-	dst_pixfmt = V4L2_PIX_FMT_NV12;
-#if HAVE_V4L2_PIX_FMT_P010
-	if (src_view.pixelformat == V4L2_PIX_FMT_APPLE_AX03 ||
-	    src_view.pixelformat == V4L2_PIX_FMT_P010)
-		dst_pixfmt = V4L2_PIX_FMT_P010;
-#endif
+	dst_pixfmt = fgs_dst_pixfmt(ctx->drv, &src_view, dst);
 
 	/* Primary path: zero-copy async M2M FGS via scaler + Request API. */
 	if ((p->apply_grain || (fgs->configured && fgs->use_requests)) &&

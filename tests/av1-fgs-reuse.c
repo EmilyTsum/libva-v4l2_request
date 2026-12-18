@@ -16,6 +16,9 @@
 #include <unistd.h>
 #include "v4l2_request.h"
 
+#define AX12 v4l2_fourcc('A', 'X', '1', '2')
+#define AX03 v4l2_fourcc('A', 'X', '0', '3')
+
 static unsigned int create_bufs_calls;
 static unsigned int dqbuf_cap_calls;
 static unsigned int dqbuf_out_calls;
@@ -303,6 +306,114 @@ static void test_dmabuf_replaces_mismatched_fgs_backing(void)
     cleanup_mock_context(&ctx);
 }
 
+static void test_av1_linear_threshold(void)
+{
+    struct v4l2r_driver drv;
+    struct v4l2r_context *ctx;
+    struct v4l2r_surface s = {
+        .id = 4, .width = 1920, .height = 1080, .capture_index = -1,
+        .usage_hint = VA_SURFACE_ATTRIB_USAGE_HINT_DECODER,
+    };
+    uint32_t cid;
+
+    init_mock_driver(&drv);
+    v4l2r_handles_init(&drv.contexts, V4L2R_ID_OFFSET_CONTEXT);
+    drv.converter.has_av1_film_grain = true;
+    snprintf(drv.converter.media_path, sizeof(drv.converter.media_path), "/dev/null");
+    cid = v4l2r_handles_alloc(&drv.contexts, sizeof(*ctx));
+    assert(cid != 0);
+    ctx = v4l2r_handles_get(&drv, &drv.contexts, cid);
+    assert(ctx != NULL);
+    ctx->drv = &drv;
+    ctx->profile = VAProfileAV1Profile0;
+    ctx->is_avd = true;
+    ctx->picture_width = 1920;
+    ctx->picture_height = 1080;
+
+    drv.converter.capture_pixelformats[0] = V4L2_PIX_FMT_NV12;
+    drv.converter.capture_pixelformats[1] = AX12;
+    drv.converter.nb_capture_pixelformats = 2;
+
+    assert(v4l2r_av1_linear_export(&drv, &s));
+    ctx->picture_width = s.width = 3840;
+    ctx->picture_height = s.height = 2160;
+    assert(v4l2r_av1_linear_export(&drv, &s));
+    /* 32px-padded 4K (3840x2176) stays linear consistently across both gates. */
+    ctx->picture_height = s.height = 2176;
+    assert(v4l2r_av1_linear_export(&drv, &s));
+    ctx->picture_height = s.height = 2160;
+    ctx->picture_width = s.width = 4096;
+    assert(!v4l2r_av1_linear_export(&drv, &s));
+    ctx->picture_width = s.width = 7680;
+    ctx->picture_height = s.height = 4320;
+    assert(!v4l2r_av1_linear_export(&drv, &s));
+
+    v4l2r_handles_free(&drv.contexts, cid);
+    v4l2r_handles_destroy(&drv.contexts);
+    pthread_mutex_destroy(&drv.mutex);
+}
+
+static void test_interchange_fgs_in_place(void)
+{
+    struct v4l2r_driver drv;
+    struct v4l2r_surface surf = {
+        .id = 5, .width = 1920, .height = 1080, .capture_index = -1,
+        .decode_status = VA_STATUS_SUCCESS,
+    };
+    struct v4l2r_surface_backing *b = calloc(1, sizeof(*b));
+    /* AX12 1920x1080 and 1920x1088: 60x34 luma tiles, 60x34 chroma tiles. */
+    const uint32_t ax12_1080_size = 0x1fe000 + 0x20000 + 0xff000 + 0x8000;
+
+    assert(b);
+    init_mock_driver(&drv);
+    for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+        b->dmabuf_fd[i] = -1;
+    b->dmabuf_fd[0] = open("/dev/null", O_RDWR | O_CLOEXEC);
+    assert(b->dmabuf_fd[0] >= 0);
+    b->pixelformat = AX12;
+    b->width = 1920;
+    b->height = 1088;
+    b->pitch = 1920;
+    b->nb_planes = 1;
+    b->plane_size[0] = ax12_1080_size + 4096;
+    b->exported = true;
+    surf.backing = b;
+
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, AX12, 1920, 1080,
+                                              61440, ax12_1080_size) ==
+           VA_STATUS_SUCCESS);
+    assert(surf.backing == b && b->exported && !b->fgs_backing);
+
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, V4L2_PIX_FMT_NV12,
+                                              1920, 1080, 1920,
+                                              1920 * 1080 * 3 / 2) ==
+           VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    assert(surf.backing == b);
+
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, AX12, 1920, 1120,
+                                              61440, 0) ==
+           VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+
+    b->plane_size[0] = ax12_1080_size - 128;
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, AX12, 1920, 1080,
+                                              61440, 0) ==
+           VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    b->plane_size[0] = ax12_1080_size;
+
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, AX03, 1920, 1080,
+                                              0, 0) ==
+           VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+
+    b->exported = false;
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, AX12, 1920, 1080,
+                                              61440, ax12_1080_size) ==
+           VA_STATUS_SUCCESS);
+    assert(surf.backing == b && b->fgs_backing);
+
+    v4l2r_surface_free_backing(&surf);
+    pthread_mutex_destroy(&drv.mutex);
+}
+
 int main(void)
 {
     struct rlimit core = { 0, 0 };
@@ -312,5 +423,7 @@ int main(void)
     test_mmap_reuse_fgs_surface(true);
     test_mmap_preserves_early_export_rejection();
     test_dmabuf_replaces_mismatched_fgs_backing();
+    test_av1_linear_threshold();
+    test_interchange_fgs_in_place();
     return 0;
 }

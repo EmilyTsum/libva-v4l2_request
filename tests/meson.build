@@ -479,7 +479,9 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
                   'imported-layout', 'destroy-active-display',
                   'poll-only-cpu-fallback', 'mode-switch-nonblocking',
                   'imported-invalid-modifier', 'rebind-pending-display',
-                  'split-clean-display', 'split-two-targets']
+                  'split-clean-display', 'split-two-targets',
+                  'interchange-display', 'interchange-cpu-copy',
+                  'interchange-cpu-copy-probe']
     test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15)
   endforeach
   av1_fgs_reuse = executable('av1-fgs-reuse', 'av1-fgs-reuse.c', driver_sources,

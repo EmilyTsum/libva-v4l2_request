@@ -48,6 +48,7 @@ static unsigned int scaler_dqbuf_out_calls;
 static unsigned int scaler_dqbuf_cap_calls;
 static unsigned int scaler_req_queue_calls;
 static unsigned int scaler_poll_calls;
+static uint32_t scaler_cap_pixfmt;
 
 static int mock_src_memfd = -1;
 static uint8_t *mock_src_map;
@@ -74,6 +75,7 @@ static void reset_mock_state(void)
 	scaler_dqbuf_cap_calls = 0;
 	scaler_req_queue_calls = 0;
 	scaler_poll_calls = 0;
+	scaler_cap_pixfmt = 0;
 }
 
 static struct v4l2r_context *ctx;
@@ -109,6 +111,9 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 	case VIDIOC_G_FMT:
 	case VIDIOC_S_FMT: {
 		struct v4l2_format *fmt = arg;
+		if (request == VIDIOC_S_FMT && !is_decoder_fd(fd) &&
+		    fmt->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+			scaler_cap_pixfmt = fmt->fmt.pix_mp.pixelformat;
 		if (V4L2_TYPE_IS_MULTIPLANAR(fmt->type)) {
 			struct v4l2_pix_format_mplane *pix = &fmt->fmt.pix_mp;
 			if (!pix->num_planes)
@@ -867,6 +872,7 @@ static void test_mode_switch_nonblocking(void)
 	dec_capture_ready = true;
 	scaler_capture_ready = false;
 	scaler_poll_calls = 0;
+	scaler_cap_pixfmt = 0;
 
 	VADecPictureParameterBufferAV1 pic3 = make_key_pic(ref3, disp3, true);
 	assert(v4l2r_BeginPicture(&va, ctx_id, ref3) == VA_STATUS_SUCCESS);
@@ -1076,6 +1082,234 @@ static void test_split_two_targets(bool begin_display)
 	teardown_ctx();
 }
 
+/* --- Test 8: grain lands in place in an exported Interchange display ---
+ * The client exported its AX12 display pool before the first picture
+ * signalled grain. A scaler that writes AX12 must take the job into that
+ * very backing (no linear twin, no reallocation, no CPU fallback); one that
+ * only writes NV12 keeps the layout protection and never reallocates. */
+static VASurfaceID alloc_exported_ax12_surface(void)
+{
+	VASurfaceID id = alloc_unbound_surface();
+	struct v4l2r_surface *s = V4L2R_SURFACE(&drv, id);
+	struct v4l2r_surface_backing *b = calloc(1, sizeof(*b));
+
+	assert(s && b);
+	for (unsigned int p = 0; p < VIDEO_MAX_PLANES; p++)
+		b->dmabuf_fd[p] = -1;
+	b->dmabuf_fd[0] = alloc_dummy_fd();
+	b->pixelformat = V4L2_PIX_FMT_APPLE_AX12;
+	b->width = TEST_W;
+	b->height = TEST_H;
+	b->pitch = TEST_W;
+	b->nb_planes = 1;
+	b->plane_size[0] = 16384;	/* AX12 128x64 needs 12672 */
+	b->exported = true;
+	s->backing = b;
+	return id;
+}
+
+static void run_interchange_display(bool scaler_writes_ax12)
+{
+	setup_ctx(true, true);
+	ctx->capture_format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_APPLE_AX12;
+	drv.converter.pixelformats[1] = V4L2_PIX_FMT_APPLE_AX12;
+	drv.converter.nb_pixelformats = 2;
+	drv.converter.capture_pixelformats[0] = V4L2_PIX_FMT_NV12;
+	drv.converter.nb_capture_pixelformats = 1;
+	if (scaler_writes_ax12)
+		drv.converter.capture_pixelformats[
+			drv.converter.nb_capture_pixelformats++] =
+			V4L2_PIX_FMT_APPLE_AX12;
+
+	VASurfaceID ref = alloc_bound_surface();
+	VASurfaceID disp = alloc_exported_ax12_surface();
+	struct v4l2r_surface *d = V4L2R_SURFACE(&drv, disp);
+	struct v4l2r_surface_backing *b = d->backing;
+	VADecPictureParameterBufferAV1 pic = make_key_pic(ref, disp, true);
+
+	assert(v4l2r_BeginPicture(&va, ctx_id, disp) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	VAStatus st = v4l2r_SyncSurface(&va, disp);
+
+	/* Never reallocated under the client's descriptor. */
+	assert(d->backing == b && b->exported);
+	assert(b->pixelformat == V4L2_PIX_FMT_APPLE_AX12);
+	if (scaler_writes_ax12) {
+		assert(st == VA_STATUS_SUCCESS);
+		assert(d->decode_status == VA_STATUS_SUCCESS);
+		assert(scaler_cap_pixfmt == V4L2_PIX_FMT_APPLE_AX12);
+		assert(scaler_qbuf_cap_calls == 1);
+		assert(scaler_req_queue_calls == 1);
+		assert(scaler_dqbuf_cap_calls == 1);
+	} else {
+		/* Linear-only scalers cannot write it: no job is queued. */
+		assert(scaler_qbuf_cap_calls == 0);
+		assert(d->decode_status != VA_STATUS_SUCCESS);
+	}
+
+	teardown_ctx();
+}
+
+static void test_interchange_display(void)
+{
+	run_interchange_display(true);
+	run_interchange_display(false);
+	printf("av1-fgs: interchange-display ok\n");
+}
+
+/*
+ * Past the scaler's size limit (MSR23: 4096 a side and 3840x2160 pixels, so
+ * DCI 4K and 8K) no scaler job runs and the CPU fallback gets the frame. An
+ * Interchange pool must still show the clean frame there: a byte copy
+ * between identical compressed layouts, and nothing at all into a layout
+ * with another tile grid. Here the scaler writes linear only, which reaches
+ * the same fallback.
+ */
+#define AX12_128x64_SIZE 12672u
+#define AX12_OBJ_SIZE 16384u
+
+static void run_interchange_cpu_copy(uint32_t dst_height, bool expect_copy)
+{
+	int dst_fd;
+	uint8_t *dst_map;
+
+	setup_ctx(true, true);
+	ctx->capture_format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_APPLE_AX12;
+	ctx->capture_format.fmt.pix_mp.plane_fmt[0].sizeimage = AX12_OBJ_SIZE;
+	drv.converter.pixelformats[1] = V4L2_PIX_FMT_APPLE_AX12;
+	drv.converter.nb_pixelformats = 2;
+	drv.converter.capture_pixelformats[0] = V4L2_PIX_FMT_NV12;
+	drv.converter.nb_capture_pixelformats = 1;
+
+	mock_src_memfd = memfd_create("fgs-src-ax12", MFD_CLOEXEC);
+	assert(mock_src_memfd >= 0);
+	assert(ftruncate(mock_src_memfd, AX12_OBJ_SIZE) == 0);
+	mock_src_map = mmap(NULL, AX12_OBJ_SIZE, PROT_READ | PROT_WRITE,
+			    MAP_SHARED, mock_src_memfd, 0);
+	assert(mock_src_map != MAP_FAILED);
+	for (unsigned int i = 0; i < AX12_OBJ_SIZE; i++)
+		((uint8_t *)mock_src_map)[i] = (uint8_t)(i * 7 + 3);
+
+	dst_fd = memfd_create("fgs-dst-ax12", MFD_CLOEXEC);
+	assert(dst_fd >= 0);
+	assert(ftruncate(dst_fd, AX12_OBJ_SIZE) == 0);
+	dst_map = mmap(NULL, AX12_OBJ_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
+		       dst_fd, 0);
+	assert(dst_map != MAP_FAILED);
+
+	VASurfaceID ref = alloc_bound_surface();
+	struct v4l2r_surface *r = V4L2R_SURFACE(&drv, ref);
+	ctx->captures[r->capture_index].plane_size[0] = AX12_OBJ_SIZE;
+
+	VASurfaceID disp = alloc_exported_ax12_surface();
+	struct v4l2r_surface *d = V4L2R_SURFACE(&drv, disp);
+	struct v4l2r_surface_backing *b = d->backing;
+	close(b->dmabuf_fd[0]);
+	b->dmabuf_fd[0] = dst_fd;
+	b->height = dst_height;
+	b->plane_size[0] = AX12_OBJ_SIZE;
+
+	VADecPictureParameterBufferAV1 pic = make_key_pic(ref, disp, true);
+	assert(v4l2r_BeginPicture(&va, ctx_id, disp) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	VAStatus st = v4l2r_SyncSurface(&va, disp);
+
+	assert(d->backing == b && b->exported);
+	assert(scaler_qbuf_cap_calls == 0);
+	if (expect_copy) {
+		assert(st == VA_STATUS_SUCCESS);
+		assert(d->decode_status == VA_STATUS_SUCCESS);
+		assert(memcmp(dst_map, mock_src_map, AX12_128x64_SIZE) == 0);
+		for (unsigned int i = AX12_128x64_SIZE; i < AX12_OBJ_SIZE; i++)
+			assert(dst_map[i] == 0);
+	} else {
+		assert(d->decode_status != VA_STATUS_SUCCESS);
+		for (unsigned int i = 0; i < AX12_OBJ_SIZE; i++)
+			assert(dst_map[i] == 0);
+	}
+
+	teardown_ctx();
+	munmap(dst_map, AX12_OBJ_SIZE);
+	munmap(mock_src_map, AX12_OBJ_SIZE);
+	mock_src_map = NULL;
+	close(mock_src_memfd);
+	mock_src_memfd = -1;
+}
+
+static void test_interchange_cpu_copy(void)
+{
+	/* 128x64 and 128x48 share the 4x2 luma tile grid. */
+	run_interchange_cpu_copy(TEST_H, true);
+	run_interchange_cpu_copy(48, true);
+	/* 128x96 has three tile rows: another layout, never written. */
+	run_interchange_cpu_copy(96, false);
+	printf("av1-fgs: interchange-cpu-copy ok\n");
+}
+
+/* --- Test 10: a derive probe never takes an Interchange CPU copy ---
+ * FFmpeg tests vaDeriveImage() on an unused pool surface, which leaves a
+ * linear probe backing; that surface later becomes a film grain display.
+ * When the scaler cannot take the frame (past its size limit; here it
+ * cannot read AX12 at all), the CPU copy must drop the probe and look for
+ * an Interchange backing, not fail on the probe's layout. */
+static void test_interchange_cpu_copy_probe(void)
+{
+	setup_ctx(true, true);
+	ctx->capture_format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_APPLE_AX12;
+	ctx->capture_format.fmt.pix_mp.plane_fmt[0].sizeimage = AX12_OBJ_SIZE;
+	drv.converter.capture_pixelformats[0] = V4L2_PIX_FMT_NV12;
+	drv.converter.nb_capture_pixelformats = 1;
+
+	mock_src_memfd = memfd_create("fgs-src-probe", MFD_CLOEXEC);
+	assert(mock_src_memfd >= 0);
+	assert(ftruncate(mock_src_memfd, AX12_OBJ_SIZE) == 0);
+	mock_src_map = mmap(NULL, AX12_OBJ_SIZE, PROT_READ | PROT_WRITE,
+			    MAP_SHARED, mock_src_memfd, 0);
+	assert(mock_src_map != MAP_FAILED);
+
+	VASurfaceID ref = alloc_bound_surface();
+	struct v4l2r_surface *r = V4L2R_SURFACE(&drv, ref);
+	ctx->captures[r->capture_index].plane_size[0] = AX12_OBJ_SIZE;
+
+	VASurfaceID disp = alloc_unbound_surface();
+	struct v4l2r_surface *d = V4L2R_SURFACE(&drv, disp);
+	struct v4l2r_surface_backing *b = calloc(1, sizeof(*b));
+	assert(b);
+	for (unsigned int p = 0; p < VIDEO_MAX_PLANES; p++)
+		b->dmabuf_fd[p] = -1;
+	b->dmabuf_fd[0] = alloc_dummy_fd();
+	b->pixelformat = V4L2_PIX_FMT_NV12;
+	b->width = TEST_W;
+	b->height = TEST_H;
+	b->pitch = TEST_W;
+	b->nb_planes = 1;
+	b->plane_size[0] = TEST_W * TEST_H * 3 / 2;
+	b->derive_probe = true;
+	d->backing = b;
+
+	VADecPictureParameterBufferAV1 pic = make_key_pic(ref, disp, true);
+	assert(v4l2r_BeginPicture(&va, ctx_id, disp) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	(void)v4l2r_SyncSurface(&va, disp);
+
+	assert(scaler_qbuf_cap_calls == 0);
+	/* The probe is gone. The mock has no decoder to allocate an
+	 * Interchange backing from, so the copy fails for that reason,
+	 * not on the probe's linear layout. */
+	assert(!d->backing || !d->backing->derive_probe);
+	assert(d->decode_status != VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+
+	teardown_ctx();
+	munmap(mock_src_map, AX12_OBJ_SIZE);
+	mock_src_map = NULL;
+	close(mock_src_memfd);
+	mock_src_memfd = -1;
+	printf("av1-fgs: interchange-cpu-copy-probe ok\n");
+}
+
 int main(int argc, char **argv)
 {
 	const char *which = argc > 1 ? argv[1] : "all";
@@ -1109,6 +1343,15 @@ int main(int argc, char **argv)
 	if (strcmp(which, "all") == 0 ||
 	    strcmp(which, "imported-invalid-modifier") == 0)
 		test_imported_invalid_modifier();
+	if (strcmp(which, "all") == 0 ||
+	    strcmp(which, "interchange-display") == 0)
+		test_interchange_display();
+	if (strcmp(which, "all") == 0 ||
+	    strcmp(which, "interchange-cpu-copy") == 0)
+		test_interchange_cpu_copy();
+	if (strcmp(which, "all") == 0 ||
+	    strcmp(which, "interchange-cpu-copy-probe") == 0)
+		test_interchange_cpu_copy_probe();
 
 	return 0;
 }
