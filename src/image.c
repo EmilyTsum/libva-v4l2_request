@@ -163,6 +163,12 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
+	if (!surface->backing && (!surface->ctx || surface->capture_index < 0)) {
+		status = v4l2r_surface_alloc_linear_backing(drv, surface);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
+
 	status = v4l2r_surface_view(drv, surface, false, &view);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
@@ -389,6 +395,12 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
+	if (!surface->backing && (!surface->ctx || surface->capture_index < 0)) {
+		status = v4l2r_surface_alloc_linear_backing(drv, surface);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
+
 	status = v4l2r_surface_view(drv, surface, true, &view);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
@@ -450,6 +462,12 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	status = v4l2r_surface_ready(surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
+
+	if (!surface->backing && (!surface->ctx || surface->capture_index < 0)) {
+		status = v4l2r_surface_alloc_linear_backing(drv, surface);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
 
 	status = v4l2r_surface_view(drv, surface, true, &view);
 	if (status != VA_STATUS_SUCCESS)

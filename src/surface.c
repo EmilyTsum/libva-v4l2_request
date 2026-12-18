@@ -1664,9 +1664,9 @@ static bool av1_linear_export(struct v4l2r_driver *drv,
 	return match && v4l2r_converter_has_av1_fgs(drv);
 }
 
-/* Backing for a bare (unbound) surface, sized like the surface itself. */
-VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
-				     struct v4l2r_surface *surface)
+static VAStatus surface_linear_pixelformat(struct v4l2r_driver *drv,
+					   const struct v4l2r_surface *surface,
+					   uint32_t *pixelformat_out)
 {
 	uint32_t pixelformat = V4L2_PIX_FMT_NV12;
 
@@ -1686,6 +1686,36 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 #endif
 	}
 
+	*pixelformat_out = pixelformat;
+	return VA_STATUS_SUCCESS;
+}
+
+/* Linear-only standalone backing for CPU image access, writable exports,
+ * and stateful encode, bypassing Apple Interchange even when
+ * LIBVA_V4L2_APPLE_INTERCHANGE=1. */
+VAStatus v4l2r_surface_alloc_linear_backing(struct v4l2r_driver *drv,
+					    struct v4l2r_surface *surface)
+{
+	uint32_t pixelformat;
+	VAStatus status = surface_linear_pixelformat(drv, surface, &pixelformat);
+
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
+	return backing_alloc(drv, surface, surface->width, surface->height,
+			     pixelformat, 0);
+}
+
+/* Backing for a bare (unbound) surface, sized like the surface itself. */
+VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
+				     struct v4l2r_surface *surface)
+{
+	uint32_t pixelformat;
+	VAStatus status = surface_linear_pixelformat(drv, surface, &pixelformat);
+
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
 	/* Opt-in Apple Interchange: export the compressed twin when every
 	 * decoder that could decode into it produces it, the linear format
 	 * otherwise. Interchange is 4:2:0 decode only, not monochrome or
@@ -1701,8 +1731,8 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 				  twin, pixelformat) == VA_STATUS_SUCCESS)
 		return VA_STATUS_SUCCESS;
 
-	VAStatus status = backing_alloc(drv, surface, surface->width, surface->height,
-					pixelformat, 0);
+	status = backing_alloc(drv, surface, surface->width, surface->height,
+			       pixelformat, 0);
 	if (status == VA_STATUS_SUCCESS)
 		surface->backing->av1_display = display;
 	return status;
@@ -2506,6 +2536,17 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
 	status = v4l2r_surface_ready(surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
+
+	/* Writable exports (e.g. GPU-to-VAAPI encode rendering into unbound
+	 * NV12/P010 surfaces) require a linear layout: Apple Interchange is
+	 * a read-only decoder format that neither GPU render targets nor
+	 * V4L2 encoders can write or consume. */
+	if ((flags & VA_EXPORT_SURFACE_WRITE_ONLY) &&
+	    !surface->backing && (!surface->ctx || surface->capture_index < 0)) {
+		status = v4l2r_surface_alloc_linear_backing(drv, surface);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
 
 	status = v4l2r_surface_view(drv, surface, false, &view);
 	if (status != VA_STATUS_SUCCESS)
