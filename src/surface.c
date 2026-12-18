@@ -669,6 +669,46 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
 
 /* --- standalone surface backing --- */
 
+static void surface_backing_destroy(struct v4l2r_surface_backing *backing)
+{
+	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++) {
+		if (backing->map[i])
+			munmap(backing->map[i], backing->plane_size[i]);
+		if (backing->dmabuf_fd[i] >= 0)
+			close(backing->dmabuf_fd[i]);
+	}
+	free(backing);
+}
+
+void v4l2r_surface_clear_derive_probe(struct v4l2r_driver *drv,
+				      struct v4l2r_surface *surface)
+{
+	pthread_mutex_lock(&drv->mutex);
+	if (surface->backing)
+		surface->backing->derive_probe = false;
+	pthread_mutex_unlock(&drv->mutex);
+}
+
+void v4l2r_surface_drop_derive_probe(struct v4l2r_driver *drv,
+				     struct v4l2r_surface *surface)
+{
+	struct v4l2r_surface_backing *backing = NULL;
+
+	pthread_mutex_lock(&drv->mutex);
+	if (surface->backing &&
+	    surface->backing->derive_probe &&
+	    !surface->backing->av1_display &&
+	    !surface->backing->imported &&
+	    (!surface->ctx || surface->capture_index < 0) &&
+	    !surface->image_refs) {
+		backing = surface->backing;
+		surface->backing = NULL;
+	}
+	pthread_mutex_unlock(&drv->mutex);
+	if (backing)
+		surface_backing_destroy(backing);
+}
+
 void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
 {
 	struct v4l2r_surface_backing *backing = surface->backing;
@@ -676,15 +716,8 @@ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
 	if (!backing)
 		return;
 
-	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++) {
-		if (backing->map[i])
-			munmap(backing->map[i], backing->plane_size[i]);
-		if (backing->dmabuf_fd[i] >= 0)
-			close(backing->dmabuf_fd[i]);
-	}
-
-	free(backing);
 	surface->backing = NULL;
+	surface_backing_destroy(backing);
 }
 
 /* ioctl() on a probe fd, retried on EINTR. Returns 0 or -errno. */
@@ -2536,6 +2569,8 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
 	status = v4l2r_surface_ready(surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
+
+	v4l2r_surface_drop_derive_probe(drv, surface);
 
 	/* Writable exports (e.g. GPU-to-VAAPI encode rendering into unbound
 	 * NV12/P010 surfaces) require a linear layout: Apple Interchange is

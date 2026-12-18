@@ -163,35 +163,63 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
+	bool had_backing = surface->backing != NULL;
+	bool allocated_probe = false;
+
 	if (!surface->backing && (!surface->ctx || surface->capture_index < 0)) {
 		status = v4l2r_surface_alloc_linear_backing(drv, surface);
 		if (status != VA_STATUS_SUCCESS)
 			return status;
+		pthread_mutex_lock(&drv->mutex);
+		surface->backing->derive_probe = true;
+		pthread_mutex_unlock(&drv->mutex);
+		allocated_probe = true;
 	}
 
 	status = v4l2r_surface_view(drv, surface, false, &view);
-	if (status != VA_STATUS_SUCCESS)
+	if (status != VA_STATUS_SUCCESS) {
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return status;
+	}
+
+	if (!had_backing && !allocated_probe && surface->backing != NULL) {
+		pthread_mutex_lock(&drv->mutex);
+		surface->backing->derive_probe = true;
+		pthread_mutex_unlock(&drv->mutex);
+		allocated_probe = true;
+	}
 
 	if (!view.info->linear || !view.info->va_fourcc ||
-	    !v4l2r_modifier_is_linear(view.drm_modifier))
+	    !v4l2r_modifier_is_linear(view.drm_modifier)) {
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
 
 	/* Zero-copy is only possible when luma and chroma share one plane
 	 * starting at offset 0 with matching pitch. */
-	if (view.nb_planes != 1)
+	if (view.nb_planes != 1) {
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
 	if (view.has_layout &&
 	    (view.plane_obj[0] != 0 || view.plane_obj[1] != 0 ||
 	     view.plane_offset[0] != 0 ||
-	     view.plane_pitch[0] != view.plane_pitch[1]))
+	     view.plane_pitch[0] != view.plane_pitch[1])) {
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+	}
 
 	pthread_mutex_lock(&drv->mutex);
 	image_id = v4l2r_handles_alloc(&drv->images, sizeof(*image_object));
 	image_object = V4L2R_IMAGE(drv, image_id);
 	if (!image_object) {
 		pthread_mutex_unlock(&drv->mutex);
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	}
 
@@ -200,6 +228,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (!buffer) {
 		v4l2r_handles_free(&drv->images, image_id);
 		pthread_mutex_unlock(&drv->mutex);
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	}
 	pthread_mutex_unlock(&drv->mutex);
@@ -239,6 +269,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		v4l2r_handles_free(&drv->buffers, buffer_id);
 		v4l2r_handles_free(&drv->images, image_id);
 		pthread_mutex_unlock(&drv->mutex);
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return status;
 	}
 
@@ -254,6 +286,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		v4l2r_handles_free(&drv->buffers, buffer_id);
 		v4l2r_handles_free(&drv->images, image_id);
 		pthread_mutex_unlock(&drv->mutex);
+		if (allocated_probe)
+			v4l2r_surface_drop_derive_probe(drv, surface);
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 	buffer->derived = true;
@@ -263,6 +297,7 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	image_object->image = *image;
 	pthread_mutex_lock(&drv->mutex);
 	image_object->source = surface;
+	buffer->derived_surface = surface;
 	surface->image_refs++;
 	pthread_mutex_unlock(&drv->mutex);
 
@@ -289,8 +324,10 @@ VAStatus v4l2r_DestroyImage(VADriverContextP va_ctx, VAImageID image_id)
 	 * Releasing that ownership here prevents an image retaining an ID
 	 * that could otherwise be recycled for an unrelated parameter buffer. */
 	struct v4l2r_buffer *buffer = V4L2R_BUFFER(drv, buffer_id);
-	if (buffer)
+	if (buffer) {
 		buffer->image_owned = false;
+		buffer->derived_surface = NULL;
+	}
 	v4l2r_handles_free(&drv->images, image_id);
 	pthread_mutex_unlock(&drv->mutex);
 
@@ -399,6 +436,8 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		status = v4l2r_surface_alloc_linear_backing(drv, surface);
 		if (status != VA_STATUS_SUCCESS)
 			return status;
+	} else {
+		v4l2r_surface_clear_derive_probe(drv, surface);
 	}
 
 	status = v4l2r_surface_view(drv, surface, true, &view);
@@ -467,6 +506,8 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		status = v4l2r_surface_alloc_linear_backing(drv, surface);
 		if (status != VA_STATUS_SUCCESS)
 			return status;
+	} else {
+		v4l2r_surface_clear_derive_probe(drv, surface);
 	}
 
 	status = v4l2r_surface_view(drv, surface, true, &view);

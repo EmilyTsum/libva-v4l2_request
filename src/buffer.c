@@ -171,6 +171,9 @@ VAStatus v4l2r_MapBuffer(VADriverContextP va_ctx, VABufferID buf_id, void **pbuf
 		buffer->coded_seg.buf = buffer->data;
 		*pbuf = &buffer->coded_seg;
 	} else {
+		if (buffer->derived && buffer->derived_surface &&
+		    buffer->derived_surface->backing)
+			buffer->derived_surface->backing->derive_probe = false;
 		*pbuf = buffer->data;
 	}
 	pthread_mutex_unlock(&drv->mutex);
