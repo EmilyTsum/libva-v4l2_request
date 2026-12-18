@@ -357,7 +357,7 @@ if have_ave_offline_suite
                   'async-two-sessions', 'async-teardown-race',
                   'error-paths',
                   '1080p-crop', 'limits', 'modifiers-prime', 'rc-qp',
-                  'concurrency-uaf', 'force-keyframe-gop']
+                  'concurrency-uaf', 'force-keyframe-gop', 'dmabuf-mplane']
     test('ave-encode-' + case, ave_encode, args: [case], timeout: 15)
   endforeach
 endif

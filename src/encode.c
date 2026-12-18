@@ -176,6 +176,17 @@ static uint32_t profile_raw_fourcc(VAProfile profile)
 	return V4L2_PIX_FMT_NV12;
 }
 
+static uint32_t raw_fourcc_mplane(uint32_t single_fourcc)
+{
+	if (single_fourcc == V4L2_PIX_FMT_NV12)
+		return V4L2_PIX_FMT_NV12M;
+#if HAVE_V4L2_PIX_FMT_P010
+	if (single_fourcc == V4L2_PIX_FMT_P010)
+		return V4L2_PIX_FMT_P010M;
+#endif
+	return 0;
+}
+
 static uint32_t enc_max_bitrate(const struct v4l2r_context *ctx)
 {
 	return profile_is_hevc(ctx->profile) ?
@@ -866,15 +877,18 @@ static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
 
 static void enc_free_dmabuf_bounce(struct v4l2r_enc *enc)
 {
-	if (enc->dmabuf_bounce.addr) {
-		munmap(enc->dmabuf_bounce.addr, enc->dmabuf_bounce.size);
-		enc->dmabuf_bounce.addr = NULL;
-	}
-	enc->dmabuf_bounce.size = 0;
-	enc->dmabuf_bounce.offset = 0;
-	if (enc->dmabuf_bounce_fd >= 0) {
-		close(enc->dmabuf_bounce_fd);
-		enc->dmabuf_bounce_fd = -1;
+	for (unsigned int p = 0; p < 2; p++) {
+		if (enc->dmabuf_bounce[p].addr) {
+			munmap(enc->dmabuf_bounce[p].addr,
+			       enc->dmabuf_bounce[p].size);
+			enc->dmabuf_bounce[p].addr = NULL;
+		}
+		enc->dmabuf_bounce[p].size = 0;
+		enc->dmabuf_bounce[p].offset = 0;
+		if (enc->dmabuf_bounce_fd[p] >= 0) {
+			close(enc->dmabuf_bounce_fd[p]);
+			enc->dmabuf_bounce_fd[p] = -1;
+		}
 	}
 }
 
@@ -912,6 +926,7 @@ static void enc_stop_and_close(struct v4l2r_driver *drv,
 		ioctl(enc->fd, VIDIOC_STREAMOFF, &cap_type);
 	}
 	enc->streaming = false;
+	enc->output_two_plane = false;
 	enc->force_keyframe_unsupported = false;
 	enc->last_idr_frame = 0;
 	enc_unmap_queues(enc);
@@ -1005,7 +1020,8 @@ VAStatus v4l2r_enc_create(struct v4l2r_context *ctx,
 	enc->cqp_qp = -1;
 	enc->pic_init_qp = -1;
 	enc->coded_buf_id = VA_INVALID_ID;
-	enc->dmabuf_bounce_fd = -1;
+	enc->dmabuf_bounce_fd[0] = -1;
+	enc->dmabuf_bounce_fd[1] = -1;
 
 	ctx->enc = enc;
 	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO, "enc-create", 0,
@@ -1525,6 +1541,80 @@ static bool enc_view_dmabuf_ok(const struct v4l2r_enc *enc,
 	return true;
 }
 
+struct enc_dmabuf_mplane_layout {
+	unsigned int obj[2];
+	uint32_t off[2];
+	uint32_t stride[2];
+};
+
+static bool enc_mplane_spans_ok(const struct enc_dmabuf_mplane_layout *mp,
+				const struct v4l2r_frame_view *view,
+				uint64_t size0, uint64_t size1)
+{
+	uint64_t end0 = (uint64_t)mp->off[0] + size0;
+	uint64_t end1 = (uint64_t)mp->off[1] + size1;
+
+	if (end0 > UINT32_MAX || end1 > UINT32_MAX)
+		return false;
+	if (end0 > view->plane_size[mp->obj[0]] ||
+	    end1 > view->plane_size[mp->obj[1]])
+		return false;
+	if ((mp->obj[0] == mp->obj[1] ||
+	     view->dmabuf_fd[mp->obj[0]] == view->dmabuf_fd[mp->obj[1]]) &&
+	    !(end0 <= mp->off[1] || end1 <= mp->off[0]))
+		return false;
+	return true;
+}
+
+/*
+ * Check whether a surface can be submitted via 2-plane V4L2_PIX_FMT_NV12M /
+ * V4L2_PIX_FMT_P010M zero-copy DMABUF (separate Y/UV DMA-BUFs or non-contiguous
+ * UV offset such as 1088-padded 1080p).
+ */
+static bool enc_view_dmabuf_mplane_ok(const struct v4l2r_enc *enc,
+				      const struct v4l2r_frame_view *view,
+				      struct enc_dmabuf_mplane_layout *out)
+{
+	struct enc_dmabuf_mplane_layout mp;
+	uint32_t sample_bytes = enc->raw_fourcc == V4L2_PIX_FMT_NV12 ? 1 : 2;
+	uint32_t min_stride_y = enc->width * sample_bytes;
+	uint32_t min_stride_uv = ((enc->width + 1u) & ~1u) * sample_bytes;
+	uint32_t max_stride = 2u * 4096u * sample_bytes;
+	uint64_t need_y, need_uv;
+
+	if (!enc->mplane || !raw_fourcc_mplane(enc->raw_fourcc))
+		return false;
+	if (view->pixelformat != enc->raw_fourcc)
+		return false;
+	if (!v4l2r_modifier_is_linear(view->drm_modifier))
+		return false;
+	if (!view_plane_layout(view, 0, &mp.obj[0], &mp.off[0], &mp.stride[0]) ||
+	    !view_plane_layout(view, 1, &mp.obj[1], &mp.off[1], &mp.stride[1]))
+		return false;
+	if (mp.obj[0] >= view->nb_planes || mp.obj[1] >= view->nb_planes)
+		return false;
+	if (view->dmabuf_fd[mp.obj[0]] < 0 || view->dmabuf_fd[mp.obj[1]] < 0)
+		return false;
+	if (view->plane_size[mp.obj[0]] > UINT32_MAX ||
+	    view->plane_size[mp.obj[1]] > UINT32_MAX)
+		return false;
+	if ((mp.off[0] & 63u) || (mp.off[1] & 63u) ||
+	    (mp.stride[0] & 63u) || (mp.stride[1] & 63u))
+		return false;
+	if (mp.stride[0] < min_stride_y || mp.stride[0] > max_stride ||
+	    mp.stride[1] < min_stride_uv || mp.stride[1] > max_stride)
+		return false;
+
+	need_y = (uint64_t)mp.stride[0] * enc->height;
+	need_uv = (uint64_t)mp.stride[1] * ((enc->height + 1u) / 2u);
+	if (!enc_mplane_spans_ok(&mp, view, need_y, need_uv))
+		return false;
+
+	if (out)
+		*out = mp;
+	return true;
+}
+
 static int32_t enc_effective_cqp_qp(const struct v4l2r_enc *enc)
 {
 	if (enc->cqp_qp >= 0)
@@ -1739,9 +1829,11 @@ static int enc_configure_and_start_one(struct v4l2r_context *ctx,
 		V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
 		V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	struct v4l2_streamparm parm = { .type = out_type };
+	struct enc_dmabuf_mplane_layout mp_layout = {0};
 	uint32_t dmabuf_y_off = 0, dmabuf_stride = 0;
 	bool use_dmabuf = enc_view_dmabuf_ok(enc, src_view,
 					     &dmabuf_y_off, &dmabuf_stride);
+	bool use_two_plane = false;
 	int ret;
 
 	/* 1. Coded CAPTURE format first (Apple AVE derives raw limits from it). */
@@ -1762,44 +1854,79 @@ static int enc_configure_and_start_one(struct v4l2r_context *ctx,
 	if (v4l2r_format_pixelformat(&enc->capture_format) != enc->coded_fourcc)
 		return -EINVAL;
 
-	/* 2. Raw OUTPUT format second (requesting imported stride if DMABUF). */
-	memset(&enc->output_format, 0, sizeof(enc->output_format));
-	enc->output_format.type = out_type;
-	if (enc->mplane) {
-		enc->output_format.fmt.pix_mp.pixelformat = enc->raw_fourcc;
-		enc->output_format.fmt.pix_mp.width = enc->width;
-		enc->output_format.fmt.pix_mp.height = enc->height;
-		enc->output_format.fmt.pix_mp.num_planes = 1;
-		if (use_dmabuf)
-			enc->output_format.fmt.pix_mp.plane_fmt[0].bytesperline =
-				dmabuf_stride;
-	} else {
-		enc->output_format.fmt.pix.pixelformat = enc->raw_fourcc;
-		enc->output_format.fmt.pix.width = enc->width;
-		enc->output_format.fmt.pix.height = enc->height;
-		if (use_dmabuf)
-			enc->output_format.fmt.pix.bytesperline = dmabuf_stride;
+	/* 2. Raw OUTPUT format second.
+	 *    If the input surface is non-contiguous or 2-plane (e.g. 1088-padded
+	 *    1080p UV offset or separate Y/UV DMA-BUFs), probe 2-plane NV12M / P010M
+	 *    for zero-copy DMABUF before falling back to single-plane MMAP copy. */
+	if (!use_dmabuf && enc_view_dmabuf_mplane_ok(enc, src_view, &mp_layout)) {
+		uint32_t mp_fourcc = raw_fourcc_mplane(enc->raw_fourcc);
+
+		if (mp_fourcc && enum_has_format(enc->fd, out_type, mp_fourcc)) {
+			struct v4l2_format mp_fmt = { .type = out_type };
+
+			mp_fmt.fmt.pix_mp.pixelformat = mp_fourcc;
+			mp_fmt.fmt.pix_mp.width = enc->width;
+			mp_fmt.fmt.pix_mp.height = enc->height;
+			mp_fmt.fmt.pix_mp.num_planes = 2;
+			mp_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = mp_layout.stride[0];
+			mp_fmt.fmt.pix_mp.plane_fmt[1].bytesperline = mp_layout.stride[1];
+
+			if (ioctl(enc->fd, VIDIOC_S_FMT, &mp_fmt) == 0 &&
+			    v4l2r_format_pixelformat(&mp_fmt) == mp_fourcc &&
+			    v4l2r_format_width(&mp_fmt) == enc->width &&
+			    v4l2r_format_height(&mp_fmt) == enc->height &&
+			    mp_fmt.fmt.pix_mp.num_planes == 2 &&
+			    mp_fmt.fmt.pix_mp.plane_fmt[0].bytesperline == mp_layout.stride[0] &&
+			    mp_fmt.fmt.pix_mp.plane_fmt[1].bytesperline == mp_layout.stride[1] &&
+			    enc_mplane_spans_ok(&mp_layout, src_view,
+						mp_fmt.fmt.pix_mp.plane_fmt[0].sizeimage,
+						mp_fmt.fmt.pix_mp.plane_fmt[1].sizeimage)) {
+				enc->output_format = mp_fmt;
+				use_dmabuf = true;
+				use_two_plane = true;
+			}
+		}
 	}
-	if (ioctl(enc->fd, VIDIOC_S_FMT, &enc->output_format) < 0)
-		return -errno;
-	if (v4l2r_format_pixelformat(&enc->output_format) != enc->raw_fourcc ||
-	    v4l2r_format_width(&enc->output_format) != enc->width ||
-	    v4l2r_format_height(&enc->output_format) != enc->height)
-		return -EINVAL;
 
-	/* Verify the kernel kept the imported stride and size for DMABUF;
-	 * otherwise fall back cleanly to MMAP copy before allocating queues. */
-	if (use_dmabuf) {
-		uint32_t negotiated_stride =
-			v4l2r_format_bytesperline(&enc->output_format);
-		uint32_t negotiated_size = enc->mplane ?
-			enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage :
-			enc->output_format.fmt.pix.sizeimage;
+	if (!use_two_plane) {
+		memset(&enc->output_format, 0, sizeof(enc->output_format));
+		enc->output_format.type = out_type;
+		if (enc->mplane) {
+			enc->output_format.fmt.pix_mp.pixelformat = enc->raw_fourcc;
+			enc->output_format.fmt.pix_mp.width = enc->width;
+			enc->output_format.fmt.pix_mp.height = enc->height;
+			enc->output_format.fmt.pix_mp.num_planes = 1;
+			if (use_dmabuf)
+				enc->output_format.fmt.pix_mp.plane_fmt[0].bytesperline =
+					dmabuf_stride;
+		} else {
+			enc->output_format.fmt.pix.pixelformat = enc->raw_fourcc;
+			enc->output_format.fmt.pix.width = enc->width;
+			enc->output_format.fmt.pix.height = enc->height;
+			if (use_dmabuf)
+				enc->output_format.fmt.pix.bytesperline = dmabuf_stride;
+		}
+		if (ioctl(enc->fd, VIDIOC_S_FMT, &enc->output_format) < 0)
+			return -errno;
+		if (v4l2r_format_pixelformat(&enc->output_format) != enc->raw_fourcc ||
+		    v4l2r_format_width(&enc->output_format) != enc->width ||
+		    v4l2r_format_height(&enc->output_format) != enc->height)
+			return -EINVAL;
 
-		if (negotiated_stride != dmabuf_stride ||
-		    (uint64_t)dmabuf_y_off + negotiated_size >
-		    src_view->plane_size[0])
-			use_dmabuf = false;
+		/* Verify the kernel kept the imported stride and size for DMABUF;
+		 * otherwise fall back cleanly to MMAP copy before allocating queues. */
+		if (use_dmabuf) {
+			uint32_t negotiated_stride =
+				v4l2r_format_bytesperline(&enc->output_format);
+			uint32_t negotiated_size = enc->mplane ?
+				enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage :
+				enc->output_format.fmt.pix.sizeimage;
+
+			if (negotiated_stride != dmabuf_stride ||
+			    (uint64_t)dmabuf_y_off + negotiated_size >
+			    src_view->plane_size[0])
+				use_dmabuf = false;
+		}
 	}
 
 	/* Refresh CAPTURE format (S_FMT(OUTPUT) updates CAPTURE sizeimage). */
@@ -1818,6 +1945,7 @@ static int enc_configure_and_start_one(struct v4l2r_context *ctx,
 
 	/* 5. Allocate OUTPUT & CAPTURE queues. */
 	enc->output_memory = use_dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
+	enc->output_two_plane = use_two_plane;
 	if (use_dmabuf) {
 		struct v4l2_requestbuffers req = {
 			.count = 2,
@@ -1854,14 +1982,19 @@ static int enc_configure_and_start_one(struct v4l2r_context *ctx,
 	}
 
 	enc->streaming = true;
-	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO, "enc-start", 0,
-		   "started %.4s -> %.4s %ux%u (%s, %u out / %u cap bufs) on %s",
-		   (const char *)&enc->raw_fourcc,
-		   (const char *)&enc->coded_fourcc,
-		   enc->width, enc->height,
-		   use_dmabuf ? "dmabuf zero-copy" : "mmap",
-		   enc->nb_out_bufs, enc->nb_cap_bufs,
-		   ctx->drv->encoders[enc->encoder_index].video_path);
+	{
+		uint32_t active_raw_fourcc = v4l2r_format_pixelformat(&enc->output_format);
+
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO, "enc-start", 0,
+			   "started %.4s -> %.4s %ux%u (%s, %u out / %u cap bufs) on %s",
+			   (const char *)&active_raw_fourcc,
+			   (const char *)&enc->coded_fourcc,
+			   enc->width, enc->height,
+			   use_dmabuf ? (use_two_plane ? "dmabuf 2-plane zero-copy" :
+							 "dmabuf zero-copy") : "mmap",
+			   enc->nb_out_bufs, enc->nb_cap_bufs,
+			   ctx->drv->encoders[enc->encoder_index].video_path);
+	}
 	return 0;
 }
 
@@ -1995,8 +2128,77 @@ static VAStatus enc_copy_view_to_mmap(const struct v4l2r_enc *enc,
 	return VA_STATUS_SUCCESS;
 }
 
+static VAStatus enc_copy_view_to_mplane_bounce(const struct v4l2r_enc *enc,
+					       const struct v4l2r_frame_view *view,
+					       struct v4l2r_enc_buf dst[2])
+{
+	uint32_t sample_bytes = enc->raw_fourcc == V4L2_PIX_FMT_NV12 ? 1 : 2;
+	uint32_t dst_stride0 = enc->output_format.fmt.pix_mp.plane_fmt[0].bytesperline;
+	uint32_t dst_stride1 = enc->output_format.fmt.pix_mp.plane_fmt[1].bytesperline;
+	uint32_t dst_size0 = enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage;
+	uint32_t dst_size1 = enc->output_format.fmt.pix_mp.plane_fmt[1].sizeimage;
+	uint32_t y_rows = enc->height;
+	uint32_t uv_rows = (enc->height + 1u) / 2;
+	size_t y_row_bytes = (size_t)enc->width * sample_bytes;
+	size_t uv_row_bytes = ((size_t)enc->width + 1u) / 2 * 2 * sample_bytes;
+	unsigned int obj0, obj1;
+	uint32_t off0, off1, pitch0, pitch1;
+	uint8_t *dst_y = dst[0].addr;
+	uint8_t *dst_uv = dst[1].addr;
+
+	if (view->pixelformat != enc->raw_fourcc)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+	if (!v4l2r_modifier_is_linear(view->drm_modifier))
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	if (!y_rows || !dst_y || !dst_uv || !dst_stride0 || !dst_stride1 ||
+	    dst_stride0 < y_row_bytes || dst_stride1 < uv_row_bytes ||
+	    dst_size0 > dst[0].size || dst_size1 > dst[1].size ||
+	    (uint64_t)dst_stride0 * y_rows > dst[0].size ||
+	    (uint64_t)dst_stride1 * uv_rows > dst[1].size)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	if (!view_plane_layout(view, 0, &obj0, &off0, &pitch0) ||
+	    !view_plane_layout(view, 1, &obj1, &off1, &pitch1))
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	if (obj0 >= view->nb_planes || obj1 >= view->nb_planes ||
+	    !view->map[obj0] || !view->map[obj1])
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	if (y_row_bytes > pitch0 || uv_row_bytes > pitch1 ||
+	    (uint64_t)off0 + (uint64_t)(y_rows - 1) * pitch0 + y_row_bytes >
+	    view->plane_size[obj0] ||
+	    (uint64_t)off1 + (uint64_t)(uv_rows - 1) * pitch1 + uv_row_bytes >
+	    view->plane_size[obj1])
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	const uint8_t *src_y = (const uint8_t *)view->map[obj0] + off0;
+	const uint8_t *src_uv = (const uint8_t *)view->map[obj1] + off1;
+
+	if (pitch0 == dst_stride0 && y_row_bytes == dst_stride0) {
+		memcpy(dst_y, src_y, (size_t)dst_stride0 * y_rows);
+	} else {
+		for (uint32_t y = 0; y < y_rows; y++)
+			memcpy(dst_y + (size_t)y * dst_stride0,
+			       src_y + (size_t)y * pitch0, y_row_bytes);
+	}
+	size_t written_y = (size_t)dst_stride0 * y_rows;
+	if (dst_size0 > written_y)
+		memset(dst_y + written_y, 0, dst_size0 - written_y);
+
+	if (pitch1 == dst_stride1 && uv_row_bytes == dst_stride1) {
+		memcpy(dst_uv, src_uv, (size_t)dst_stride1 * uv_rows);
+	} else {
+		for (uint32_t y = 0; y < uv_rows; y++)
+			memcpy(dst_uv + (size_t)y * dst_stride1,
+			       src_uv + (size_t)y * pitch1, uv_row_bytes);
+	}
+	size_t written_uv = (size_t)dst_stride1 * uv_rows;
+	if (dst_size1 > written_uv)
+		memset(dst_uv + written_uv, 0, dst_size1 - written_uv);
+
+	return VA_STATUS_SUCCESS;
+}
+
 /*
- * Allocate a single reusable DMA-BUF from the active encoder node matching
+ * Allocate reusable DMA-BUF(s) from the active encoder node matching
  * enc->output_format. Used if a mid-stream surface arrives with a different
  * stride/offset/plane-count after the session already latched DMABUF mode, so
  * we can copy into it and keep encoding without restarting the session.
@@ -2010,16 +2212,15 @@ static VAStatus enc_ensure_dmabuf_bounce(struct v4l2r_context *ctx)
 	struct v4l2_requestbuffers req = {0};
 	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
 	struct v4l2_buffer buf = {0};
-	struct v4l2_exportbuffer exp = {0};
-	uint32_t want_stride = v4l2r_format_bytesperline(&enc->output_format);
-	uint32_t want_size = enc->mplane ?
-		enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage :
-		enc->output_format.fmt.pix.sizeimage;
-	uint32_t length;
-	void *addr;
+	unsigned int nb_planes = enc->output_two_plane ? 2 : 1;
+	uint32_t want_fourcc = v4l2r_format_pixelformat(&enc->output_format);
+	int new_fds[2] = { -1, -1 };
+	struct v4l2r_enc_buf new_bufs[2] = {0};
 	int fd;
 
-	if (enc->dmabuf_bounce_fd >= 0 && enc->dmabuf_bounce.addr)
+	if (enc->dmabuf_bounce_fd[0] >= 0 && enc->dmabuf_bounce[0].addr &&
+	    (!enc->output_two_plane ||
+	     (enc->dmabuf_bounce_fd[1] >= 0 && enc->dmabuf_bounce[1].addr)))
 		return VA_STATUS_SUCCESS;
 
 	fd = open(e->video_path, O_RDWR | O_CLOEXEC);
@@ -2030,11 +2231,22 @@ static VAStatus enc_ensure_dmabuf_bounce(struct v4l2r_context *ctx)
 	    ioctl(fd, VIDIOC_S_FMT, &out_fmt) < 0)
 		goto fail;
 
-	if (v4l2r_format_pixelformat(&out_fmt) != enc->raw_fourcc ||
+	if (v4l2r_format_pixelformat(&out_fmt) != want_fourcc ||
 	    v4l2r_format_width(&out_fmt) != enc->width ||
 	    v4l2r_format_height(&out_fmt) != enc->height ||
-	    v4l2r_format_bytesperline(&out_fmt) != want_stride)
+	    v4l2r_format_num_planes(&out_fmt) != nb_planes)
 		goto fail;
+
+	for (unsigned int p = 0; p < nb_planes; p++) {
+		uint32_t want_stride = enc->mplane ?
+			enc->output_format.fmt.pix_mp.plane_fmt[p].bytesperline :
+			enc->output_format.fmt.pix.bytesperline;
+		uint32_t got_stride = enc->mplane ?
+			out_fmt.fmt.pix_mp.plane_fmt[p].bytesperline :
+			out_fmt.fmt.pix.bytesperline;
+		if (got_stride != want_stride)
+			goto fail;
+	}
 
 	req.count = 1;
 	req.type = out_fmt.type;
@@ -2046,37 +2258,55 @@ static VAStatus enc_ensure_dmabuf_bounce(struct v4l2r_context *ctx)
 	buf.memory = V4L2_MEMORY_MMAP;
 	buf.index = 0;
 	if (enc->mplane) {
-		buf.length = 1;
+		buf.length = nb_planes;
 		buf.m.planes = planes;
 	}
 	if (ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0)
 		goto fail;
 
-	length = enc->mplane ? buf.m.planes[0].length : buf.length;
-	if (length < want_size)
-		goto fail;
+	for (unsigned int p = 0; p < nb_planes; p++) {
+		struct v4l2_exportbuffer exp = {0};
+		uint32_t want_size = enc->mplane ?
+			enc->output_format.fmt.pix_mp.plane_fmt[p].sizeimage :
+			enc->output_format.fmt.pix.sizeimage;
+		uint32_t length = enc->mplane ? buf.m.planes[p].length : buf.length;
+		void *addr;
 
-	exp.type = out_fmt.type;
-	exp.index = 0;
-	exp.plane = 0;
-	exp.flags = O_RDWR | O_CLOEXEC;
-	if (ioctl(fd, VIDIOC_EXPBUF, &exp) < 0)
-		goto fail;
+		if (length < want_size)
+			goto fail;
 
-	addr = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, exp.fd, 0);
-	if (addr == MAP_FAILED) {
-		close(exp.fd);
-		goto fail;
+		exp.type = out_fmt.type;
+		exp.index = 0;
+		exp.plane = p;
+		exp.flags = O_RDWR | O_CLOEXEC;
+		if (ioctl(fd, VIDIOC_EXPBUF, &exp) < 0)
+			goto fail;
+
+		addr = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, exp.fd, 0);
+		if (addr == MAP_FAILED) {
+			close(exp.fd);
+			goto fail;
+		}
+		new_fds[p] = exp.fd;
+		new_bufs[p].addr = addr;
+		new_bufs[p].size = length;
+		new_bufs[p].offset = 0;
 	}
 
 	close(fd);
-	enc->dmabuf_bounce_fd = exp.fd;
-	enc->dmabuf_bounce.addr = addr;
-	enc->dmabuf_bounce.size = length;
-	enc->dmabuf_bounce.offset = 0;
+	for (unsigned int p = 0; p < nb_planes; p++) {
+		enc->dmabuf_bounce_fd[p] = new_fds[p];
+		enc->dmabuf_bounce[p] = new_bufs[p];
+	}
 	return VA_STATUS_SUCCESS;
 
 fail:
+	for (unsigned int p = 0; p < 2; p++) {
+		if (new_bufs[p].addr)
+			munmap(new_bufs[p].addr, new_bufs[p].size);
+		if (new_fds[p] >= 0)
+			close(new_fds[p]);
+	}
 	close(fd);
 	return VA_STATUS_ERROR_ALLOCATION_FAILED;
 }
@@ -2168,9 +2398,9 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	struct v4l2r_frame_view local_view = {0};
 	int dup_fds[VIDEO_MAX_PLANES];
 	unsigned int nb_dup_fds = 0;
-	int dmabuf_submit_fd = -1;
-	uint32_t dmabuf_y_off = 0;
-	uint32_t dmabuf_buf_len = 0;
+	int dmabuf_submit_fd[2] = { -1, -1 };
+	uint32_t dmabuf_off[2] = { 0, 0 };
+	uint32_t dmabuf_buf_len[2] = { 0, 0 };
 	uint32_t mmap_bytesused = 0;
 	bool need_start = false;
 	struct v4l2_plane cap_planes[VIDEO_MAX_PLANES] = {0};
@@ -2278,25 +2508,71 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 			nb_dup_fds = k + 1;
 		}
 	} else if (enc->output_memory == V4L2_MEMORY_DMABUF) {
-		uint32_t stride = 0;
-		uint32_t sizeimage = enc->mplane ?
-			enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage :
-			enc->output_format.fmt.pix.sizeimage;
+		bool direct_ok = false;
 
-		if (enc_view_dmabuf_ok(enc, &view, &dmabuf_y_off, &stride) &&
-		    stride == v4l2r_format_bytesperline(&enc->output_format) &&
-		    (uint64_t)dmabuf_y_off + sizeimage <= view.plane_size[0]) {
-			int fd = fcntl(view.dmabuf_fd[0], F_DUPFD_CLOEXEC, 0);
+		if (enc->output_two_plane) {
+			struct enc_dmabuf_mplane_layout mp;
 
-			if (fd < 0)
-				return VA_STATUS_ERROR_OPERATION_FAILED;
-			dup_fds[0] = fd;
-			nb_dup_fds = 1;
-			dmabuf_submit_fd = fd;
-			dmabuf_buf_len = view.plane_size[0];
+			if (enc_view_dmabuf_mplane_ok(enc, &view, &mp) &&
+			    mp.stride[0] ==
+				enc->output_format.fmt.pix_mp.plane_fmt[0].bytesperline &&
+			    mp.stride[1] ==
+				enc->output_format.fmt.pix_mp.plane_fmt[1].bytesperline &&
+			    enc_mplane_spans_ok(&mp, &view,
+						enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage,
+						enc->output_format.fmt.pix_mp.plane_fmt[1].sizeimage)) {
+				int fd0 = fcntl(view.dmabuf_fd[mp.obj[0]],
+						F_DUPFD_CLOEXEC, 0);
+				int fd1;
+
+				if (fd0 < 0)
+					return VA_STATUS_ERROR_OPERATION_FAILED;
+				dup_fds[0] = fd0;
+				nb_dup_fds = 1;
+				if (mp.obj[1] == mp.obj[0]) {
+					fd1 = fd0;
+				} else {
+					fd1 = fcntl(view.dmabuf_fd[mp.obj[1]],
+						    F_DUPFD_CLOEXEC, 0);
+					if (fd1 < 0) {
+						close_dup_fds(dup_fds, nb_dup_fds);
+						return VA_STATUS_ERROR_OPERATION_FAILED;
+					}
+					dup_fds[1] = fd1;
+					nb_dup_fds = 2;
+				}
+				dmabuf_submit_fd[0] = fd0;
+				dmabuf_submit_fd[1] = fd1;
+				dmabuf_off[0] = mp.off[0];
+				dmabuf_off[1] = mp.off[1];
+				dmabuf_buf_len[0] = (uint32_t)view.plane_size[mp.obj[0]];
+				dmabuf_buf_len[1] = (uint32_t)view.plane_size[mp.obj[1]];
+				direct_ok = true;
+			}
 		} else {
-			/* Mid-stream layout change: bounce through a reusable
-			 * encoder-allocated DMA-BUF matching the active queue
+			uint32_t stride = 0;
+			uint32_t sizeimage = enc->mplane ?
+				enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage :
+				enc->output_format.fmt.pix.sizeimage;
+
+			if (enc_view_dmabuf_ok(enc, &view, &dmabuf_off[0], &stride) &&
+			    stride == v4l2r_format_bytesperline(&enc->output_format) &&
+			    (uint64_t)dmabuf_off[0] + sizeimage <= view.plane_size[0]) {
+				int fd = fcntl(view.dmabuf_fd[0], F_DUPFD_CLOEXEC, 0);
+
+				if (fd < 0)
+					return VA_STATUS_ERROR_OPERATION_FAILED;
+				dup_fds[0] = fd;
+				nb_dup_fds = 1;
+				dmabuf_submit_fd[0] = fd;
+				dmabuf_buf_len[0] = view.plane_size[0];
+				direct_ok = true;
+			}
+		}
+
+		if (!direct_ok) {
+			/* Mid-stream layout change: bounce through reusable
+			 * encoder-allocated DMA-BUF(s) matching the active queue
 			 * instead of failing the frame or restarting the session. */
 			status = enc_ensure_dmabuf_bounce(ctx);
 			if (status != VA_STATUS_SUCCESS)
@@ -2304,14 +2580,26 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 			status = v4l2r_surface_view(drv, src, true, &view);
 			if (status != VA_STATUS_SUCCESS)
 				return status;
-			status = enc_copy_view_to_mmap(enc, &view,
-						       &enc->dmabuf_bounce,
-						       &mmap_bytesused);
-			if (status != VA_STATUS_SUCCESS)
-				return status;
-			dmabuf_submit_fd = enc->dmabuf_bounce_fd;
-			dmabuf_y_off = 0;
-			dmabuf_buf_len = enc->dmabuf_bounce.size;
+			if (enc->output_two_plane) {
+				status = enc_copy_view_to_mplane_bounce(
+					enc, &view, enc->dmabuf_bounce);
+				if (status != VA_STATUS_SUCCESS)
+					return status;
+				for (unsigned int p = 0; p < 2; p++) {
+					dmabuf_submit_fd[p] = enc->dmabuf_bounce_fd[p];
+					dmabuf_off[p] = 0;
+					dmabuf_buf_len[p] = enc->dmabuf_bounce[p].size;
+				}
+			} else {
+				status = enc_copy_view_to_mmap(enc, &view,
+							       &enc->dmabuf_bounce[0],
+							       &mmap_bytesused);
+				if (status != VA_STATUS_SUCCESS)
+					return status;
+				dmabuf_submit_fd[0] = enc->dmabuf_bounce_fd[0];
+				dmabuf_off[0] = 0;
+				dmabuf_buf_len[0] = enc->dmabuf_bounce[0].size;
+			}
 		}
 	} else {
 		/* Steady-state MMAP path: copy pixels into the next OUTPUT
@@ -2339,15 +2627,29 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 			goto phase3;
 		}
 		if (enc->output_memory == V4L2_MEMORY_DMABUF) {
-			uint32_t stride = 0;
+			if (enc->output_two_plane) {
+				struct enc_dmabuf_mplane_layout mp;
 
-			if (!enc_view_dmabuf_ok(enc, &local_view,
-						&dmabuf_y_off, &stride)) {
-				status = VA_STATUS_ERROR_INVALID_SURFACE;
-				goto phase3;
+				if (!enc_view_dmabuf_mplane_ok(enc, &local_view, &mp)) {
+					status = VA_STATUS_ERROR_INVALID_SURFACE;
+					goto phase3;
+				}
+				for (unsigned int p = 0; p < 2; p++) {
+					dmabuf_submit_fd[p] = local_view.dmabuf_fd[mp.obj[p]];
+					dmabuf_off[p] = mp.off[p];
+					dmabuf_buf_len[p] = (uint32_t)local_view.plane_size[mp.obj[p]];
+				}
+			} else {
+				uint32_t stride = 0;
+
+				if (!enc_view_dmabuf_ok(enc, &local_view,
+							&dmabuf_off[0], &stride)) {
+					status = VA_STATUS_ERROR_INVALID_SURFACE;
+					goto phase3;
+				}
+				dmabuf_submit_fd[0] = local_view.dmabuf_fd[0];
+				dmabuf_buf_len[0] = local_view.plane_size[0];
 			}
-			dmabuf_submit_fd = local_view.dmabuf_fd[0];
-			dmabuf_buf_len = local_view.plane_size[0];
 		} else {
 			unsigned int mapped = 0;
 
@@ -2421,20 +2723,31 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	out_buf.timestamp.tv_usec = (suseconds_t)(enc->frame_count % 1000000ull);
 
 	if (enc->output_memory == V4L2_MEMORY_DMABUF) {
-		uint32_t sizeimage = enc->mplane ?
-			enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage :
-			enc->output_format.fmt.pix.sizeimage;
+		if (enc->mplane && enc->output_two_plane) {
+			for (unsigned int p = 0; p < 2; p++) {
+				uint32_t sz = enc->output_format.fmt.pix_mp.plane_fmt[p].sizeimage;
 
-		if (enc->mplane) {
-			out_planes[0].m.fd = dmabuf_submit_fd;
-			out_planes[0].data_offset = dmabuf_y_off;
-			out_planes[0].length = dmabuf_buf_len;
-			out_planes[0].bytesused = dmabuf_y_off + sizeimage;
+				out_planes[p].m.fd = dmabuf_submit_fd[p];
+				out_planes[p].data_offset = dmabuf_off[p];
+				out_planes[p].length = dmabuf_buf_len[p];
+				out_planes[p].bytesused = dmabuf_off[p] + sz;
+			}
+			out_buf.length = 2;
+			out_buf.m.planes = out_planes;
+		} else if (enc->mplane) {
+			uint32_t sizeimage = enc->output_format.fmt.pix_mp.plane_fmt[0].sizeimage;
+
+			out_planes[0].m.fd = dmabuf_submit_fd[0];
+			out_planes[0].data_offset = dmabuf_off[0];
+			out_planes[0].length = dmabuf_buf_len[0];
+			out_planes[0].bytesused = dmabuf_off[0] + sizeimage;
 			out_buf.length = 1;
 			out_buf.m.planes = out_planes;
 		} else {
-			out_buf.m.fd = dmabuf_submit_fd;
-			out_buf.length = dmabuf_buf_len;
+			uint32_t sizeimage = enc->output_format.fmt.pix.sizeimage;
+
+			out_buf.m.fd = dmabuf_submit_fd[0];
+			out_buf.length = dmabuf_buf_len[0];
 			out_buf.bytesused = sizeimage;
 		}
 	} else {
@@ -2585,7 +2898,7 @@ VAStatus v4l2r_enc_finish(struct v4l2r_context *ctx)
 		out_buf.type = enc->output_format.type;
 		out_buf.memory = enc->output_memory;
 		if (enc->mplane) {
-			out_buf.length = 1;
+			out_buf.length = enc->output_two_plane ? 2 : 1;
 			out_buf.m.planes = out_planes;
 		}
 		io_ret = enc_dequeue_until(enc->fd, &out_buf, POLLOUT,
