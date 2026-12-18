@@ -743,6 +743,8 @@ struct v4l2r_enc {
 	bool drop_filler;
 	/* Keyframe period; V4L2R_ENC_GOP_OPEN for none after the first. */
 	uint32_t gop_size;
+	/* Actual GOP size latched from VIDIOC_S_CTRL(GOP_SIZE); 0 if open/unset. */
+	uint32_t applied_gop_size;
 	uint32_t fps_num;
 	uint32_t fps_den;
 	uint32_t level_idc;
@@ -783,7 +785,7 @@ struct v4l2r_enc {
 	bool have_pic_param;
 	bool force_keyframe;
 	bool force_keyframe_unsupported;
-	uint64_t last_idr_frame;
+	bool gop_phase_shifted;
 	uint8_t last_picture;
 	int32_t pic_init_qp;
 	int32_t slice_qp_delta;

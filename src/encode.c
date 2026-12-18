@@ -927,8 +927,9 @@ static void enc_stop_and_close(struct v4l2r_driver *drv,
 	}
 	enc->streaming = false;
 	enc->output_two_plane = false;
+	enc->applied_gop_size = 0;
 	enc->force_keyframe_unsupported = false;
-	enc->last_idr_frame = 0;
+	enc->gop_phase_shifted = false;
 	enc_unmap_queues(enc);
 	enc_free_dmabuf_bounce(enc);
 	if (enc->fd >= 0) {
@@ -1220,14 +1221,16 @@ static VAStatus enc_parse_h264_seq(struct v4l2r_context *ctx,
 
 	if (seq->level_idc)
 		enc->level_idc = seq->level_idc;
-	if (seq->intra_period == 1)
-		enc->gop_size = 1;
-	else if (seq->intra_idr_period)
-		enc->gop_size = clamp_u32(seq->intra_idr_period, 1, 65535);
-	else if (seq->intra_period)
-		enc->gop_size = clamp_u32(seq->intra_period, 1, 65535);
-	else
-		enc->gop_size = V4L2R_ENC_GOP_OPEN;
+	if (!enc->streaming) {
+		if (seq->intra_period == 1)
+			enc->gop_size = 1;
+		else if (seq->intra_idr_period)
+			enc->gop_size = clamp_u32(seq->intra_idr_period, 1, 65535);
+		else if (seq->intra_period)
+			enc->gop_size = clamp_u32(seq->intra_period, 1, 65535);
+		else
+			enc->gop_size = V4L2R_ENC_GOP_OPEN;
+	}
 
 	/* In VBR mode clients write peak bitrate into seq->bits_per_second
 	 * while MiscParameterTypeRateControl carries target_percentage; never
@@ -1276,12 +1279,14 @@ static VAStatus enc_parse_hevc_seq(struct v4l2r_context *ctx,
 
 	if (seq->general_level_idc)
 		enc->level_idc = seq->general_level_idc;
-	if (seq->intra_idr_period)
-		enc->gop_size = clamp_u32(seq->intra_idr_period, 1, 65535);
-	else if (seq->intra_period)
-		enc->gop_size = clamp_u32(seq->intra_period, 1, 65535);
-	else
-		enc->gop_size = V4L2R_ENC_GOP_OPEN;
+	if (!enc->streaming) {
+		if (seq->intra_idr_period)
+			enc->gop_size = clamp_u32(seq->intra_idr_period, 1, 65535);
+		else if (seq->intra_period)
+			enc->gop_size = clamp_u32(seq->intra_period, 1, 65535);
+		else
+			enc->gop_size = V4L2R_ENC_GOP_OPEN;
+	}
 
 	if (seq->bits_per_second && !enc->have_rc_bitrate)
 		enc->bitrate = clamp_u32(seq->bits_per_second,
@@ -1595,9 +1600,6 @@ static bool enc_view_dmabuf_mplane_ok(const struct v4l2r_enc *enc,
 		return false;
 	if (view->dmabuf_fd[mp.obj[0]] < 0 || view->dmabuf_fd[mp.obj[1]] < 0)
 		return false;
-	if (view->plane_size[mp.obj[0]] > UINT32_MAX ||
-	    view->plane_size[mp.obj[1]] > UINT32_MAX)
-		return false;
 	if ((mp.off[0] & 63u) || (mp.off[1] & 63u) ||
 	    (mp.stride[0] & 63u) || (mp.stride[1] & 63u))
 		return false;
@@ -1660,6 +1662,8 @@ static int enc_apply_session_controls(struct v4l2r_context *ctx)
 	}
 	(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
 			   V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+	enc->applied_gop_size = 0;
+	enc->gop_phase_shifted = false;
 	if (enc->gop_size == V4L2R_ENC_GOP_OPEN) {
 		struct v4l2_query_ext_ctrl gop = {
 			.id = V4L2_CID_MPEG_VIDEO_GOP_SIZE,
@@ -1671,8 +1675,13 @@ static int enc_apply_session_controls(struct v4l2r_context *ctx)
 					   (int32_t)(gop.maximum > INT32_MAX ?
 						     INT32_MAX : gop.maximum));
 	} else {
-		(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-				   (int32_t)clamp_u32(enc->gop_size, 0, 65535));
+		struct v4l2_control ctrl = {
+			.id = V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+			.value = (int32_t)clamp_u32(enc->gop_size, 0, 65535),
+		};
+
+		if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0 && ctrl.value > 0)
+			enc->applied_gop_size = (uint32_t)ctrl.value;
 	}
 
 	if (hevc) {
@@ -2688,15 +2697,15 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 					 (int32_t)br) == 0)
 				enc->last_applied_bitrate = br;
 		}
-		bool periodic_idr = enc->gop_size > 0 &&
-			enc->gop_size != V4L2R_ENC_GOP_OPEN &&
-			((enc->frame_count - enc->last_idr_frame) % enc->gop_size) == 0;
+		bool periodic_idr = !enc->gop_phase_shifted &&
+			enc->applied_gop_size > 0 &&
+			(enc->frame_count % enc->applied_gop_size) == 0;
 		if (enc->force_keyframe && enc->frame_count > 0 &&
 		    !enc->force_keyframe_unsupported && !periodic_idr) {
 			int fk_ret = enc_set_ctrl(
 				enc->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0);
 			if (fk_ret == 0) {
-				enc->last_idr_frame = enc->frame_count;
+				enc->gop_phase_shifted = true;
 			} else if (fk_ret == -EOPNOTSUPP || fk_ret == -ENOTTY) {
 				enc->force_keyframe_unsupported = true;
 				v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO,
@@ -2705,8 +2714,6 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 					   "V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME unsupported; "
 					   "skipping further mid-GOP keyframe requests");
 			}
-		} else if (periodic_idr) {
-			enc->last_idr_frame = enc->frame_count;
 		}
 	}
 

@@ -175,6 +175,7 @@ static bool inject_bframes_reject;
 static bool inject_filler;
 static bool inject_sfmt_clamp_height;
 static bool inject_force_keyframe_eopnotsupp;
+static int32_t inject_gop_size_clamp;
 static bool fast_clock;
 static uint64_t mock_clock_ns;
 
@@ -228,6 +229,7 @@ static void mock_reset(void)
 	inject_filler = false;
 	inject_sfmt_clamp_height = false;
 	inject_force_keyframe_eopnotsupp = false;
+	inject_gop_size_clamp = 0;
 	fast_clock = false;
 	mock_clock_ns = 1000000000ull;
 	poll_waiting_count = 0;
@@ -1023,6 +1025,8 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			f->header_mode = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
+			if (inject_gop_size_clamp > 0 && c->value > inject_gop_size_clamp)
+				c->value = inject_gop_size_clamp;
 			f->gop_size = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
@@ -3429,8 +3433,10 @@ static void test_force_keyframe_gop(void)
 {
 	init_ave_driver();
 
-	/* Part 1: periodic GOP-boundary IDRs skip FORCE_KEY_FRAME, while
-	 * mid-GOP forced IDRs still send it and reset the GOP phase. */
+	/* Part 1: periodic GOP-boundary IDRs skip FORCE_KEY_FRAME while unshifted;
+	 * once a mid-GOP forced IDR succeeds, subsequent IDR requests (including
+	 * ordinal % gop == 0) are sent rather than skipped on non-phase-resetting
+	 * encoders. */
 	VAConfigAttrib attribs[2] = {
 		{ .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
 		{ .type = VAConfigAttribRateControl, .value = VA_RC_VBR },
@@ -3462,14 +3468,15 @@ static void test_force_keyframe_gop(void)
 
 	VAEncSliceParameterBufferH264 sl = { 0 };
 
-	/* Frame 0: initial IDR (last_idr=0, count=0).
-	 * Frame 3: natural periodic IDR at +3 (skipped, last_idr=3, count=0).
-	 * Frame 4: mid-GOP IDR at +1 (sent, last_idr=4, count=1).
-	 * Frame 6: mid-GOP IDR at +2 since last_idr=4 (sent, last_idr=6, count=2).
-	 * Frame 9: natural periodic IDR at +3 since last_idr=6 (skipped, count=2). */
+	/* Frame 0: initial IDR (count=0).
+	 * Frame 3: natural periodic IDR at ordinal 3 % 3 == 0 (skipped, count=0).
+	 * Frame 4: mid-GOP IDR (sent, sets gop_phase_shifted, count=1).
+	 * Frame 6: subsequent IDR at ordinal 6 % 3 == 0 (sent, count=2).
+	 * Frame 7: subsequent IDR at 4 + 3 (sent, count=3).
+	 * Frame 9: subsequent IDR at ordinal 9 % 3 == 0 (sent, count=4). */
 	for (unsigned int frame = 0; frame <= 9; frame++) {
 		bool want_idr = (frame == 0 || frame == 3 || frame == 4 ||
-				 frame == 6 || frame == 9);
+				 frame == 6 || frame == 7 || frame == 9);
 		VABufferID bufs[3];
 		int nb = 0;
 
@@ -3497,8 +3504,12 @@ static void test_force_keyframe_gop(void)
 			assert(last_ctrl_snapshot.force_keyframe_count == 0);
 		else if (frame < 6)
 			assert(last_ctrl_snapshot.force_keyframe_count == 1);
-		else
+		else if (frame == 6)
 			assert(last_ctrl_snapshot.force_keyframe_count == 2);
+		else if (frame < 9)
+			assert(last_ctrl_snapshot.force_keyframe_count == 3);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 4);
 	}
 
 	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
@@ -3543,6 +3554,71 @@ static void test_force_keyframe_gop(void)
 		else
 			assert(last_ctrl_snapshot.force_keyframe_count == 1);
 	}
+
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+
+	/* Part 3: applied_gop_size latches the driver-clamped ctrl.value from
+	 * VIDIOC_S_CTRL(GOP_SIZE), and a mid-stream SPS changing intra_period
+	 * while streaming must not cause FORCE_KEY_FRAME to be skipped. */
+	inject_force_keyframe_eopnotsupp = false;
+	inject_gop_size_clamp = 4;
+	last_ctrl_snapshot.force_keyframe_count = 0;
+
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+	seq.intra_period = 8;
+	seq.intra_idr_period = 8;
+	pic.coded_buf = coded_id;
+
+	/* Frame 0: initial IDR; driver clamps GOP_SIZE 8 -> 4.
+	 * Frame 4: IDR at 4 % 4 == 0 (skipped because clamped GOP is 4, not 8).
+	 * Frame 6: mid-stream SPS sets intra_period=3, and IDR is requested at
+	 *          6 % 3 == 0; must NOT skip because kernel latched GOP 4. */
+	for (unsigned int frame = 0; frame <= 6; frame++) {
+		bool want_idr = (frame == 0 || frame == 4 || frame == 6);
+		VABufferID bufs[3];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x60 + frame), 0xa0);
+		if (frame == 0) {
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(seq), 1, &seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		} else if (frame == 6) {
+			VAEncSequenceParameterBufferH264 new_seq = seq;
+			new_seq.intra_period = 3;
+			new_seq.intra_idr_period = 3;
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(new_seq), 1, &new_seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		}
+		pic.pic_fields.bits.idr_pic_flag = want_idr ? 1 : 0;
+		sl.slice_type = want_idr ? 2 : 0;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(pic), 1, &pic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSliceParameterBufferType,
+					   sizeof(sl), 1, &sl, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		if (frame == 0)
+			assert(last_ctrl_snapshot.gop_size == 4);
+		if (frame < 6)
+			assert(last_ctrl_snapshot.force_keyframe_count == 0);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 1);
+	}
+	inject_gop_size_clamp = 0;
 
 	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
 	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
