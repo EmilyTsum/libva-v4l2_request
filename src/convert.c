@@ -28,8 +28,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <linux/dma-buf.h>
 #include <linux/media.h>
 #include <linux/videodev2.h>
 #include <linux/v4l2-controls.h>
@@ -531,6 +533,7 @@ VAStatus v4l2r_QueryVideoProcPipelineCaps(VADriverContextP va_ctx,
 	static VAProcColorStandardType color_standards[] = {
 		VAProcColorStandardBT601,
 		VAProcColorStandardBT709,
+		VAProcColorStandardBT2020,
 	};
 	static uint32_t pixel_formats[] = {
 		VA_FOURCC_NV12,
@@ -619,6 +622,36 @@ VAStatus v4l2r_vpp_begin_picture(struct v4l2r_context *ctx,
 	return VA_STATUS_SUCCESS;
 }
 
+/* Convert the per-picture ARGB border to NV12 using the advertised
+ * output matrices. Unspecified video defaults to studio-range BT.601. */
+static void vpp_set_background(struct v4l2r_vpp *vpp,
+			       const VAProcPipelineParameterBuffer *params)
+{
+	uint32_t argb = params->output_background_color;
+	bool hd = params->output_color_standard == VAProcColorStandardBT709 ||
+		(params->output_color_standard == VAProcColorStandardExplicit &&
+		 params->output_color_properties.matrix_coefficients == 1);
+	bool wide = params->output_color_standard == VAProcColorStandardBT2020 ||
+		(params->output_color_standard == VAProcColorStandardExplicit &&
+		 params->output_color_properties.matrix_coefficients == 9);
+	bool full = params->output_color_properties.color_range == VA_SOURCE_RANGE_FULL;
+	vpp->background = argb;
+	if (!(argb >> 24))
+		return;
+	int red = (argb >> 16) & 255, green = (argb >> 8) & 255, blue = argb & 255;
+	int kr = wide ? 2627 : hd ? 2126 : 2990;
+	int kb = wide ? 593 : hd ? 722 : 1140;
+	int luma = kr * red + (10000 - kr - kb) * green + kb * blue;
+	int64_t scale = full ? 255 : 224;
+	int64_t du = 2 * (10000 - kb) * 255;
+	int64_t dv = 2 * (10000 - kr) * 255;
+
+	vpp->bg_yuv[0] = (full ? 0 : 16) +
+		(luma * (full ? 255 : 219) + 1275000) / 2550000;
+	vpp->bg_yuv[1] = (128 * du + scale * (10000 * blue - luma) + (du - 1) / 2) / du;
+	vpp->bg_yuv[2] = (128 * dv + scale * (10000 * red - luma) + (dv - 1) / 2) / dv;
+}
+
 VAStatus v4l2r_vpp_render_buffer(struct v4l2r_context *ctx,
 				 struct v4l2r_buffer *buf)
 {
@@ -659,6 +692,14 @@ VAStatus v4l2r_vpp_render_buffer(struct v4l2r_context *ctx,
 		vpp->dst_region = (VARectangle) {
 			0, 0, target->width, target->height,
 		};
+	/* The scaler passes through YUV levels. Convert only when both
+	 * ranges are explicit and different, never for unknown metadata. */
+	uint8_t in = params->input_color_properties.color_range;
+	uint8_t out = params->output_color_properties.color_range;
+	vpp->range_target = ((in == VA_SOURCE_RANGE_FULL && out == VA_SOURCE_RANGE_REDUCED) ||
+			     (in == VA_SOURCE_RANGE_REDUCED && out == VA_SOURCE_RANGE_FULL)) ?
+			    out : VA_SOURCE_RANGE_UNKNOWN;
+	vpp_set_background(vpp, params);
 	vpp->rotation = params->rotation_state;
 	vpp->mirror = params->mirror_state;
 	vpp->have_params = true;
@@ -728,7 +769,7 @@ static int vpp_set_control(int fd, uint32_t id, int32_t value)
 }
 
 static int vpp_set_rect(int fd, enum v4l2_buf_type type, uint32_t target,
-			const VARectangle *region)
+			const VARectangle *region, VARectangle *effective)
 {
 	struct v4l2_selection selection = {
 		.type = type,
@@ -741,7 +782,19 @@ static int vpp_set_rect(int fd, enum v4l2_buf_type type, uint32_t target,
 		},
 	};
 
-	return ioctl(fd, VIDIOC_S_SELECTION, &selection) < 0 ? -errno : 0;
+	if (ioctl(fd, VIDIOC_S_SELECTION, &selection) < 0)
+		return -errno;
+
+	if (effective) {
+		const struct v4l2_rect *r = &selection.r;
+
+		if (r->left < 0 || r->top < 0 || r->left > INT16_MAX ||
+		    r->top > INT16_MAX || !r->width || !r->height ||
+		    r->width > UINT16_MAX || r->height > UINT16_MAX)
+			return -ERANGE;
+		*effective = (VARectangle){r->left, r->top, r->width, r->height};
+	}
+	return 0;
 }
 
 /*
@@ -808,9 +861,11 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 	    vpp_set_control(vpp->fd, V4L2_CID_VFLIP,
 			    !!(vpp->mirror & VA_MIRROR_VERTICAL)) < 0 ||
 	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-			 V4L2_SEL_TGT_CROP, &vpp->src_region) < 0 ||
+			 V4L2_SEL_TGT_CROP, &vpp->src_region, NULL) < 0 ||
 	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-			 V4L2_SEL_TGT_COMPOSE, &vpp->dst_region) < 0)
+			 V4L2_SEL_TGT_COMPOSE, &vpp->dst_region,
+			 &vpp->effective_dst_region) < 0 ||
+	    !vpp_region_valid(&vpp->effective_dst_region, dst->width, dst->height))
 		goto fail;
 
 	reqbufs = (struct v4l2_requestbuffers) {
@@ -924,6 +979,108 @@ static VAStatus vpp_run(struct v4l2r_vpp *vpp,
 	return VA_STATUS_SUCCESS;
 }
 
+static int vpp_cpu_sync(int fd, uint64_t flags)
+{
+	struct dma_buf_sync sync = { .flags = flags | DMA_BUF_SYNC_RW };
+	int ret;
+
+	do {
+		ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+	} while (ret < 0 && errno == EINTR);
+	return ret;
+}
+
+/* Map the nominal NV12 intervals [16,235] and [16,240] to [0,255]
+ * or back, rounding once. Clip superblack and superwhite on expansion. */
+static void vpp_range_lut(uint8_t table[256], unsigned int plane, uint8_t target)
+{
+	unsigned int span = plane ? 224 : 219;
+
+	for (unsigned int x = 0; x < 256; x++) {
+		if (target == VA_SOURCE_RANGE_REDUCED)
+			table[x] = 16 + (x * span + 127) / 255;
+		else if (x <= 16)
+			table[x] = 0;
+		else if (x >= 16 + span)
+			table[x] = 255;
+		else
+			table[x] = ((x - 16) * 255 + span / 2) / span;
+	}
+}
+
+/* Finish the composed pixels and border in one CPU access after DQBUF.
+ * The ARGB border is already expressed in the output range. */
+static VAStatus vpp_finish_nv12(struct v4l2r_vpp *vpp,
+			       const struct v4l2r_frame_view *dst)
+{
+	/* The scaler may align COMPOSE to chroma boundaries. Use the
+	 * negotiated rectangle for CPU work, keeping the request as the
+	 * cache key for the next frame. */
+	const VARectangle *r = &vpp->effective_dst_region;
+	unsigned int alpha = vpp->background >> 24;
+	uint32_t w = dst->width, h = dst->height;
+	uint8_t *base = dst->map[0];
+	unsigned int pitch[2] = {dst->pitch, dst->pitch};
+	uint64_t offset[2] = {0, (uint64_t)dst->pitch * h};
+	unsigned int widths[2] = {w, (w + 1u) & ~1u};
+	unsigned int rows[2] = {h, (h + 1u) / 2};
+
+	if (!base || base == MAP_FAILED)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	for (unsigned int p = 0; p < 2; p++) {
+		if (dst->has_layout) {
+			if (dst->plane_obj[p])
+				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+			pitch[p] = dst->plane_pitch[p];
+			offset[p] = dst->plane_offset[p];
+		}
+		if (pitch[p] < widths[p] ||
+		    offset[p] + (uint64_t)(rows[p] - 1) * pitch[p] +
+			    widths[p] > dst->plane_size[0])
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+	}
+
+	if (vpp_cpu_sync(dst->dmabuf_fd[0], DMA_BUF_SYNC_START) < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	for (unsigned int p = 0; p < 2; p++) {
+		unsigned int top = r->y >> p;
+		unsigned int bottom = (r->y + r->height + p) >> p;
+		unsigned int left = r->x & ~p;
+		unsigned int right = (r->x + r->width + p) & ~p;
+		uint8_t table[256];
+
+		if (vpp->range_target)
+			vpp_range_lut(table, p, vpp->range_target);
+
+		for (unsigned int y = 0; y < rows[p]; y++) {
+			uint8_t *row = base + offset[p] + (size_t)y * pitch[p];
+			bool inside = y >= top && y < bottom;
+
+			if (inside && vpp->range_target)
+				for (unsigned int x = left; x < right; x++)
+					row[x] = table[row[x]];
+			if (!alpha)
+				continue;
+
+			for (unsigned int side = 0; side < (inside ? 2u : 1u); side++) {
+				unsigned int start = side ? right : 0;
+				unsigned int end = inside && !side ? left : widths[p];
+
+				if (!p && alpha == 255) {
+					memset(row + start, vpp->bg_yuv[0], end - start);
+					continue;
+				}
+				for (unsigned int x = start; x < end; x++) {
+					unsigned int c = vpp->bg_yuv[p ? 1 + (x & 1) : 0];
+					row[x] = (c * alpha + row[x] * (255 - alpha) + 127) / 255;
+				}
+			}
+		}
+	}
+	return vpp_cpu_sync(dst->dmabuf_fd[0], DMA_BUF_SYNC_END) < 0 ?
+		VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
+}
+
 VAStatus v4l2r_vpp_end_picture(struct v4l2r_context *ctx)
 {
 	struct v4l2r_vpp *vpp = ctx->vpp;
@@ -981,7 +1138,18 @@ VAStatus v4l2r_vpp_end_picture(struct v4l2r_context *ctx)
 	if (status != VA_STATUS_SUCCESS)
 		goto done;
 
+	bool fill = (vpp->background >> 24) &&
+		(vpp->effective_dst_region.width != dst_view.width ||
+		 vpp->effective_dst_region.height != dst_view.height);
+	bool finish = fill || vpp->range_target;
+	if (finish) {
+		status = v4l2r_surface_view(ctx->drv, dst, true, &dst_view);
+		if (status != VA_STATUS_SUCCESS)
+			goto done;
+	}
 	status = vpp_run(vpp, &src_view, &dst_view);
+	if (status == VA_STATUS_SUCCESS && finish)
+		status = vpp_finish_nv12(vpp, &dst_view);
 	if (status == VA_STATUS_SUCCESS) {
 		/* A valid retry replaces the failed destination's contents. */
 		dst->decode_status = VA_STATUS_SUCCESS;

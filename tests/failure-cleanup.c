@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <linux/dma-buf.h>
 #include <linux/media.h>
 #include <va/va_drmcommon.h>
 #include "v4l2_request.h"
@@ -232,7 +233,7 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     OP(VIDIOC_STREAMON); OP(VIDIOC_STREAMOFF); OP(VIDIOC_S_EXT_CTRLS);
     OP(VIDIOC_QUERY_EXT_CTRL); OP(VIDIOC_QBUF); OP(VIDIOC_DQBUF);
     OP(VIDIOC_EXPBUF); OP(MEDIA_REQUEST_IOC_REINIT); OP(MEDIA_REQUEST_IOC_QUEUE);
-    OP(VIDIOC_S_CTRL); OP(VIDIOC_S_SELECTION);
+    OP(VIDIOC_S_CTRL); OP(VIDIOC_S_SELECTION); OP(DMA_BUF_IOCTL_SYNC);
 #undef OP
     if (fault(name)) {
         /* Only capability alternatives may complete despite a failed probe.
@@ -369,6 +370,14 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         fds[i].streaming) {
         errno = EBUSY; return -1;
     }
+    if (request == VIDIOC_S_SELECTION) {
+        struct v4l2_selection *sel = arg;
+        if (sel->target == V4L2_SEL_TGT_COMPOSE) {
+            sel->r.left &= ~1;
+            sel->r.top &= ~1;
+        }
+    }
+    if (request == DMA_BUF_IOCTL_SYNC) return 0;
     if (request == VIDIOC_STREAMON) { fds[i].streaming = true; return 0; }
     if (request == VIDIOC_STREAMOFF) {
         fds[i].streaming = false;
@@ -675,7 +684,11 @@ static unsigned int sweep_run(const char *name, unsigned int point)
     bool creating = !strncmp(name, "create", 6);
     bool create_vpp = !strcmp(name, "create-vpp") || !strcmp(name, "create-grown");
     bool exporting = !strcmp(name, "export") || !strcmp(name, "export-single") || !strcmp(name, "export-probes");
-    bool vpp = !strcmp(name, "vpp") || pitch_retry;
+    bool reduce = !strcmp(name, "vpp-reduce");
+    bool expand = !strcmp(name, "vpp-expand");
+    bool odd = !strcmp(name, "vpp-odd-compose");
+    bool border = !strcmp(name, "vpp-border") || reduce || expand || odd;
+    bool vpp = !strcmp(name, "vpp") || pitch_retry || border;
     bool view = !strcmp(name, "view") || !strcmp(name, "view-dmabuf");
     bool pair = strstr(name, "pair") != NULL;
     bool attach_pair = !strcmp(name, "attach-pair");
@@ -725,6 +738,18 @@ static unsigned int sweep_run(const char *name, unsigned int point)
         assert(v4l2r_surface_alloc_backing(drv, V4L2R_SURFACE(drv, sid)) == VA_STATUS_SUCCESS);
         assert(table.vaBeginPicture(&va, id, sid) == VA_STATUS_SUCCESS);
         VAProcPipelineParameterBuffer params = {.surface = src};
+        VARectangle rect = {odd ? 9 : 8, odd ? 5 : 4, 48, 52};
+        if (border) {
+            params.output_region = &rect;
+            params.output_background_color = 0xffff0000;
+            if (reduce || expand) {
+                params.input_color_properties.color_range = reduce ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+                params.output_color_properties.color_range = reduce ? VA_SOURCE_RANGE_REDUCED : VA_SOURCE_RANGE_FULL;
+                struct v4l2r_frame_view frame;
+                assert(v4l2r_surface_view(drv, V4L2R_SURFACE(drv, sid), true, &frame) == VA_STATUS_SUCCESS);
+                memset(frame.map[0], 81, frame.plane_size[0]);
+            }
+        }
         VABufferID buf;
         assert(v4l2r_CreateBuffer(&va, id, VAProcPipelineParameterBufferType,
             sizeof(params), 1, &params, &buf) == VA_STATUS_SUCCESS);
@@ -809,6 +834,25 @@ static unsigned int sweep_run(const char *name, unsigned int point)
                              !strcmp(operations[point], "VIDIOC_EXPBUF")))
         failed_surface(sid);
     if (vpp) {
+        if (border && !point) {
+            struct v4l2r_frame_view frame;
+            assert(v4l2r_surface_view(drv, V4L2R_SURFACE(drv, sid), true, &frame) == VA_STATUS_SUCCESS);
+            const uint8_t *data = frame.map[0];
+            /* The mock converter preserves the initial bytes inside COMPOSE. */
+            for (unsigned int y = 0; y < 96; y++) {
+                unsigned int line = y < 64 ? y : 2 * (y - 64);
+                for (unsigned int x = 0; x < 64; x++) {
+                    bool inside = x >= 8 && x < 56 && line >= 4 && line < 56;
+                    int red = y < 64 ? 81 : (x & 1) ? 240 : 90;
+                    int result = reduce ? (y < 64 ? 86 : 87) : 0;
+                    if (expand) {
+                        result = y < 64 ? 76 : 74;
+                        red = y < 64 ? 76 : (x & 1) ? 255 : 85;
+                    }
+                    assert(data[y * frame.pitch + x] == (inside ? result : red));
+                }
+            }
+        }
         /* A rejected VPP job tears down its instance and can retry. */
         VAProcPipelineParameterBuffer params = {.surface = src};
         VARectangle region = {0, 0, 48, 48};
@@ -828,7 +872,7 @@ static unsigned int sweep_run(const char *name, unsigned int point)
             assert(table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
             /* The mock encodes the open generation in the descriptor. */
             if (!point)
-                assert((ctx->vpp->fd == previous) == (step == 0));
+                assert((ctx->vpp->fd == previous) == (step == 0 && !border));
         }
         V4L2R_CONFIG(drv, cfg)->codec = &codec;
     }
