@@ -2002,8 +2002,17 @@ VAStatus v4l2r_fgs_wait(struct v4l2r_surface *surface)
 			    (ctx->queued_capture & (UINT64_C(1) << dst_idx))) {
 				pthread_mutex_unlock(&ctx->mutex);
 				status = v4l2r_sync_capture(ctx, dst_idx);
-				if (status != VA_STATUS_SUCCESS)
+				if (status != VA_STATUS_SUCCESS) {
+					pthread_mutex_lock(&ctx->mutex);
+					p = ctx->fgs ? fgs_find_pending_dst_locked(ctx->fgs, surface) : NULL;
+					if (p)
+						p->active = false;
+					surface->decode_status = status;
+					surface->status = VASurfaceReady;
+					surface->fgs_pending = false;
+					pthread_mutex_unlock(&ctx->mutex);
 					return status;
+				}
 				continue;
 			}
 

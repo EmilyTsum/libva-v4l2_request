@@ -1122,17 +1122,18 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	/* Do not overwrite the buffer while its own last decode is in flight,
 	 * while any frame still references its current contents, or while
 	 * the format converter is still reading it. */
-	uint64_t t0 = v4l2r_now_ns();
+	bool trace = v4l2r_trace_enabled();
+	uint64_t t0 = trace ? v4l2r_now_ns() : 0;
 	if (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS)
 		return -EIO;
-	uint64_t t1 = v4l2r_now_ns();
+	uint64_t t1 = trace ? v4l2r_now_ns() : 0;
 	/* An ordering driver holds the next decode into this buffer until the
 	 * frames that read it are done, but only for the memory it still has:
 	 * a buffer that was just re-pointed at new memory keeps the wait. */
 	if ((!ctx->ref_reuse_ordered || repointed) &&
 	    v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) != VA_STATUS_SUCCESS)
 		return -EIO;
-	uint64_t t2 = v4l2r_now_ns();
+	uint64_t t2 = trace ? v4l2r_now_ns() : 0;
 	if (v4l2r_convert_drain_index(ctx, index) != VA_STATUS_SUCCESS)
 		return -EIO;
 	if (v4l2r_fgs_drain_index(ctx, index) != VA_STATUS_SUCCESS)
@@ -1150,11 +1151,12 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	 */
 	if (capture_wait_readers(ctx, &ctx->captures[index], index) < 0)
 		return -EIO;
-	uint64_t t3 = v4l2r_now_ns();
-
-	v4l2r_trace("bind wait (surface 0x%08x buf #%d): sync %.2f refwait %.2f "
-		    "readers %.2f ms\n", surface->id, index,
-		    (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6);
+	if (trace) {
+		uint64_t t3 = v4l2r_now_ns();
+		v4l2r_trace("bind wait (surface 0x%08x buf #%d): sync %.2f refwait %.2f "
+			    "readers %.2f ms\n", surface->id, index,
+			    (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6);
+	}
 
 	return 0;
 }

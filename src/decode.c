@@ -318,29 +318,43 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
 static int dequeue_completed_buffers(struct v4l2r_context *ctx,
 				      enum v4l2_buf_type type)
 {
-	uint64_t deadline = v4l2r_now_ns() + (uint64_t)V4L2R_POLL_TIMEOUT_MS * 1000000;
+	bool is_output = V4L2_TYPE_IS_OUTPUT(type);
+	uint64_t deadline = 0;
+
 	for (;;) {
+		if (is_output ? !ctx->queued_output : !ctx->queued_capture)
+			return 0;
 		int ret = dequeue_buffer(ctx, type);
 		if (ret == -EAGAIN)
 			return 0;
 		if (ret < 0 && ret != -EINTR)
 			return ret;
-		if (v4l2r_now_ns() >= deadline)
+		if (is_output ? !ctx->queued_output : !ctx->queued_capture)
+			return 0;
+		if (!deadline)
+			deadline = v4l2r_now_ns() +
+				   (uint64_t)V4L2R_POLL_TIMEOUT_MS * 1000000;
+		else if (v4l2r_now_ns() >= deadline)
 			return -ETIMEDOUT;
 	}
 }
 
 static int wait_on_capture_locked(struct v4l2r_context *ctx, uint32_t index)
 {
-	uint64_t deadline = v4l2r_now_ns() + (uint64_t)V4L2R_POLL_TIMEOUT_MS * 1000000;
-	if (ctx->queued_capture) {
-		int ret = dequeue_completed_buffers(ctx, ctx->capture_format.type);
-		if (ret < 0)
-			return ret;
-	}
+	uint64_t deadline = 0;
+
+	if (!(ctx->queued_capture & (UINT64_C(1) << index)))
+		return 0;
+
+	int ret = dequeue_completed_buffers(ctx, ctx->capture_format.type);
+	if (ret < 0)
+		return ret;
 
 	while (ctx->queued_capture & (UINT64_C(1) << index)) {
-		int ret = v4l2r_poll_until(ctx->video_fd, POLLIN, deadline);
+		if (!deadline)
+			deadline = v4l2r_now_ns() +
+				   (uint64_t)V4L2R_POLL_TIMEOUT_MS * 1000000;
+		ret = v4l2r_poll_until(ctx->video_fd, POLLIN, deadline);
 		if (ret < 0)
 			return ret;
 
