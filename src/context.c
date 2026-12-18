@@ -1061,6 +1061,22 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 			ctx->capture_memory = V4L2_MEMORY_MMAP;
 		}
 	}
+	/* A surface previously used as an AV1 FGS display target holds a
+	 * scaler-allocated backing (fgs_backing). When the client recycles
+	 * that surface as a decode target, release the internal FGS backing
+	 * so MMAP decode (or mismatched unexported DMABUF decode) can bind it.
+	 * Pre-exported Chromium surfaces have fgs_backing == false and stay
+	 * intact. */
+	if (!ctx->conv && !ctx->split_av1 && surface->backing &&
+	    surface->backing->fgs_backing &&
+	    !surface->backing->imported &&
+	    !surface->backing->av1_display &&
+	    surface->capture_index < 0 && !surface->image_refs &&
+	    (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
+	     (!surface->backing->exported &&
+	      !backing_matches_capture(ctx, surface->backing))))
+		v4l2r_surface_free_backing(surface);
+
 	if (ctx->conv) {
 		if (surface->backing &&
 		    !v4l2r_backing_matches_format(ctx, &ctx->conv->capture_format,

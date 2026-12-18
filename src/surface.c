@@ -2046,7 +2046,7 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 		    b->plane_size[0] >= min_size)
 			return VA_STATUS_SUCCESS;
 
-		if (b->imported || b->av1_display)
+		if (b->imported || b->exported || b->av1_display)
 			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
 		v4l2r_surface_free_backing(surface);
@@ -2097,6 +2097,7 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 	backing->plane_size[0] = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
 	backing->dmabuf_fd[0] = expbuf.fd;
 	backing->imported = false;
+	backing->fgs_backing = true;
 
 	surface->backing = backing;
 	return VA_STATUS_SUCCESS;
@@ -2587,7 +2588,10 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	return fill_prime_descriptor(&view, flags, descriptor);
+	status = fill_prime_descriptor(&view, flags, descriptor);
+	if (status == VA_STATUS_SUCCESS && surface->backing)
+		surface->backing->exported = true;
+	return status;
 }
 
 /* --- unsupported display path --- */

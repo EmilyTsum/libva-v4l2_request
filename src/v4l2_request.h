@@ -308,6 +308,11 @@ struct v4l2r_surface_backing {
 	bool imported;
 	/* Early-exported linear storage must survive a change of AV1 role. */
 	bool av1_display;
+	/* True once exported to a client via vaExportSurfaceHandle(); must not
+	 * be freed and replaced underneath the client. */
+	bool exported;
+	/* True when allocated internally by the AV1 film grain scaler path. */
+	bool fgs_backing;
 	/* True when allocated on demand by vaDeriveImage() and not yet mapped
 	 * or written; released if the surface is later bound for decode or
 	 * exported. Protected by drv->mutex. */

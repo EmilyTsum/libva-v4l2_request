@@ -1177,15 +1177,6 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 					return VA_STATUS_ERROR_INVALID_SURFACE;
 				if (ref_surface->ctx && ref_surface->ctx != ctx)
 					return VA_STATUS_ERROR_SURFACE_BUSY;
-				if (ref_surface->backing &&
-				    !ref_surface->backing->imported &&
-				    !ref_surface->backing->av1_display &&
-				    ref_surface->capture_index < 0 &&
-				    ctx->streaming &&
-				    ctx->capture_memory == V4L2_MEMORY_DMABUF &&
-				    ref_surface->backing->pixelformat !=
-				    v4l2r_format_pixelformat(&ctx->capture_format))
-					v4l2r_surface_free_backing(ref_surface);
 				ctx->pic.display_target = ctx->pic.target;
 				ctx->pic.target = ref_surface;
 				ref_surface->ctx = ctx;

@@ -482,4 +482,10 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
                   'split-clean-display', 'split-two-targets']
     test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15)
   endforeach
+  av1_fgs_reuse = executable('av1-fgs-reuse', 'av1-fgs-reuse.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl'])
+  test('av1-fgs-reuse', av1_fgs_reuse, timeout: 15)
 endif
