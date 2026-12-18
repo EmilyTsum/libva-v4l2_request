@@ -94,6 +94,9 @@ static inline uint64_t v4l2r_now_ns(void)
 #ifndef V4L2_PIX_FMT_APPLE_AX03
 #define V4L2_PIX_FMT_APPLE_AX03		v4l2_fourcc('A', 'X', '0', '3')
 #endif
+#ifndef V4L2_PIX_FMT_P010M
+#define V4L2_PIX_FMT_P010M		v4l2_fourcc('P', 'M', '1', '0')
+#endif
 
 #define V4L2R_ID_OFFSET_CONFIG		0x01000000
 #define V4L2R_ID_OFFSET_CONTEXT		0x02000000
@@ -744,6 +747,8 @@ struct v4l2r_enc {
 	bool drop_filler;
 	/* Keyframe period; V4L2R_ENC_GOP_OPEN for none after the first. */
 	uint32_t gop_size;
+	/* Actual GOP size latched from VIDIOC_S_CTRL(GOP_SIZE); 0 if open/unset. */
+	uint32_t applied_gop_size;
 	uint32_t fps_num;
 	uint32_t fps_den;
 	uint32_t level_idc;
@@ -756,16 +761,17 @@ struct v4l2r_enc {
 	struct v4l2_format output_format;
 	struct v4l2_format capture_format;
 	enum v4l2_memory output_memory;
+	bool output_two_plane;
 	struct v4l2r_enc_buf out_bufs[V4L2R_ENC_MAX_BUFS];
 	unsigned int nb_out_bufs;
 	unsigned int next_out_buf;
 	struct v4l2r_enc_buf cap_bufs[V4L2R_ENC_MAX_BUFS];
 	unsigned int nb_cap_bufs;
 	unsigned int next_cap_buf;
-	/* Reusable encoder-allocated DMA-BUF used if a mid-stream surface
+	/* Reusable encoder-allocated DMA-BUF(s) used if a mid-stream surface
 	 * does not match the active DMABUF queue layout. */
-	int dmabuf_bounce_fd;
-	struct v4l2r_enc_buf dmabuf_bounce;
+	int dmabuf_bounce_fd[2];
+	struct v4l2r_enc_buf dmabuf_bounce[2];
 	uint64_t frame_count;
 
 	/* The frame EndPicture queued, collected by v4l2r_enc_finish(). Its
@@ -782,6 +788,8 @@ struct v4l2r_enc {
 	VABufferID coded_buf_id;
 	bool have_pic_param;
 	bool force_keyframe;
+	bool force_keyframe_unsupported;
+	bool gop_phase_shifted;
 	uint8_t last_picture;
 	int32_t pic_init_qp;
 	int32_t slice_qp_delta;

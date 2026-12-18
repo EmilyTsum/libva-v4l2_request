@@ -76,6 +76,7 @@ struct mock_dmabuf {
 struct mock_buf {
 	uint8_t *data;
 	size_t size;
+	size_t plane_size[2];
 	uint32_t offset;
 	uint32_t bytesused;
 	uint32_t data_offset;
@@ -161,14 +162,20 @@ static uint32_t last_output_stride;
 static uint32_t last_output_width;
 static uint32_t last_output_height;
 static uint32_t last_output_pixfmt;
+static uint32_t last_output_num_planes;
+static uint32_t last_dmabuf_plane_offset[2];
+static bool last_dmabuf_plane_fd_distinct;
 static uint32_t last_capture_pixfmt;
 static struct mock_fd last_ctrl_snapshot;
+static bool mock_advertise_mplane;
 static int inject_qbuf_errno;
 static bool inject_cap_error_flag;
 static bool inject_poll_timeout;
 static bool inject_bframes_reject;
 static bool inject_filler;
 static bool inject_sfmt_clamp_height;
+static bool inject_force_keyframe_eopnotsupp;
+static int32_t inject_gop_size_clamp;
 static bool fast_clock;
 static uint64_t mock_clock_ns;
 
@@ -208,14 +215,21 @@ static void mock_reset(void)
 	last_output_width = 0;
 	last_output_height = 0;
 	last_output_pixfmt = 0;
+	last_output_num_planes = 0;
+	last_dmabuf_plane_offset[0] = 0;
+	last_dmabuf_plane_offset[1] = 0;
+	last_dmabuf_plane_fd_distinct = false;
 	last_capture_pixfmt = 0;
 	memset(&last_ctrl_snapshot, 0, sizeof(last_ctrl_snapshot));
+	mock_advertise_mplane = false;
 	inject_qbuf_errno = 0;
 	inject_cap_error_flag = false;
 	inject_poll_timeout = false;
 	inject_bframes_reject = false;
 	inject_filler = false;
 	inject_sfmt_clamp_height = false;
+	inject_force_keyframe_eopnotsupp = false;
+	inject_gop_size_clamp = 0;
 	fast_clock = false;
 	mock_clock_ns = 1000000000ull;
 	poll_waiting_count = 0;
@@ -779,14 +793,20 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 				return 0;
 			}
 		} else if (d->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-			if (d->index == 0) {
-				d->pixelformat = V4L2_PIX_FMT_NV12;
-				d->flags = 0;
-				return 0;
+			uint32_t fmts[4];
+			unsigned int n = 0;
+			bool is_hevc = f->cap_fmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC;
+
+			fmts[n++] = V4L2_PIX_FMT_NV12;
+			if (mock_advertise_mplane)
+				fmts[n++] = V4L2_PIX_FMT_NV12M;
+			if (is_hevc) {
+				fmts[n++] = V4L2_PIX_FMT_P010;
+				if (mock_advertise_mplane)
+					fmts[n++] = V4L2_PIX_FMT_P010M;
 			}
-			if (d->index == 1 &&
-			    f->cap_fmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC) {
-				d->pixelformat = V4L2_PIX_FMT_P010;
+			if (d->index < n) {
+				d->pixelformat = fmts[d->index];
 				d->flags = 0;
 				return 0;
 			}
@@ -883,10 +903,19 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 		if (fmt->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 			uint32_t pf = fmt->fmt.pix_mp.pixelformat;
 			uint32_t cap_pf = f->cap_fmt.fmt.pix_mp.pixelformat;
-			if (pf == V4L2_PIX_FMT_P010 && cap_pf != V4L2_PIX_FMT_HEVC)
+			if (!mock_advertise_mplane &&
+			    (pf == V4L2_PIX_FMT_NV12M || pf == V4L2_PIX_FMT_P010M))
 				pf = V4L2_PIX_FMT_NV12;
-			if (pf != V4L2_PIX_FMT_NV12 && pf != V4L2_PIX_FMT_P010)
+			if ((pf == V4L2_PIX_FMT_P010 || pf == V4L2_PIX_FMT_P010M) &&
+			    cap_pf != V4L2_PIX_FMT_HEVC)
 				pf = V4L2_PIX_FMT_NV12;
+			if (pf != V4L2_PIX_FMT_NV12 && pf != V4L2_PIX_FMT_P010 &&
+			    pf != V4L2_PIX_FMT_NV12M && pf != V4L2_PIX_FMT_P010M)
+				pf = V4L2_PIX_FMT_NV12;
+			bool two_plane = (pf == V4L2_PIX_FMT_NV12M ||
+					  pf == V4L2_PIX_FMT_P010M);
+			bool is10 = (pf == V4L2_PIX_FMT_P010 ||
+				     pf == V4L2_PIX_FMT_P010M);
 			uint32_t w = fmt->fmt.pix_mp.width;
 			uint32_t h = fmt->fmt.pix_mp.height;
 			if (w < 320) w = 320;
@@ -899,7 +928,7 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 				h = (uint32_t)(8912896ull / w) & ~1u;
 			if (inject_sfmt_clamp_height && h > 240)
 				h -= 16;
-			uint32_t sample = pf == V4L2_PIX_FMT_P010 ? 2u : 1u;
+			uint32_t sample = is10 ? 2u : 1u;
 			uint32_t min_stride = ALIGN_UP(w * sample, AVE_STRIDE_ALIGN);
 			uint32_t req_stride = fmt->fmt.pix_mp.plane_fmt[0].bytesperline;
 			uint32_t stride = req_stride > min_stride ?
@@ -907,23 +936,38 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 					  min_stride;
 			if (stride > 2u * 4096u * sample)
 				stride = 2u * 4096u * sample;
-			uint32_t sizeimage = stride * ALIGN_UP(h, 16u) * 3u / 2u;
 
 			fmt->fmt.pix_mp.pixelformat = pf;
 			fmt->fmt.pix_mp.width = w;
 			fmt->fmt.pix_mp.height = h;
-			fmt->fmt.pix_mp.num_planes = 1;
-			fmt->fmt.pix_mp.plane_fmt[0].bytesperline = stride;
-			fmt->fmt.pix_mp.plane_fmt[0].sizeimage = sizeimage;
+			if (two_plane) {
+				uint32_t req_stride1 = fmt->fmt.pix_mp.plane_fmt[1].bytesperline;
+				uint32_t stride1 = req_stride1 > min_stride ?
+						   ALIGN_UP(req_stride1, AVE_STRIDE_ALIGN) :
+						   min_stride;
+				if (stride1 > 2u * 4096u * sample)
+					stride1 = 2u * 4096u * sample;
+				fmt->fmt.pix_mp.num_planes = 2;
+				fmt->fmt.pix_mp.plane_fmt[0].bytesperline = stride;
+				fmt->fmt.pix_mp.plane_fmt[0].sizeimage = stride * ALIGN_UP(h, 16u);
+				fmt->fmt.pix_mp.plane_fmt[1].bytesperline = stride1;
+				fmt->fmt.pix_mp.plane_fmt[1].sizeimage = stride1 * (ALIGN_UP(h, 16u) / 2u);
+			} else {
+				uint32_t sizeimage = stride * ALIGN_UP(h, 16u) * 3u / 2u;
+				fmt->fmt.pix_mp.num_planes = 1;
+				fmt->fmt.pix_mp.plane_fmt[0].bytesperline = stride;
+				fmt->fmt.pix_mp.plane_fmt[0].sizeimage = sizeimage;
+			}
 			f->out_fmt = *fmt;
 			f->cap_fmt.fmt.pix_mp.width = w;
 			f->cap_fmt.fmt.pix_mp.height = h;
-			if (pf == V4L2_PIX_FMT_P010)
+			if (is10)
 				f->hevc_profile = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
 			last_output_stride = stride;
 			last_output_width = w;
 			last_output_height = h;
 			last_output_pixfmt = pf;
+			last_output_num_planes = fmt->fmt.pix_mp.num_planes;
 			return 0;
 		}
 		errno = EINVAL;
@@ -981,6 +1025,8 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			f->header_mode = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
+			if (inject_gop_size_clamp > 0 && c->value > inject_gop_size_clamp)
+				c->value = inject_gop_size_clamp;
 			f->gop_size = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
@@ -996,8 +1042,12 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			f->constant_quality = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
-			f->force_keyframe_next = true;
 			f->force_keyframe_count++;
+			if (inject_force_keyframe_eopnotsupp) {
+				errno = EOPNOTSUPP;
+				return -1;
+			}
+			f->force_keyframe_next = true;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
 			f->h264_profile = c->value;
@@ -1041,12 +1091,16 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			rb->count = n;
 			f->out_mem = rb->memory;
 			f->nb_out_bufs = n;
-			uint32_t sz = f->out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+			uint32_t sz0 = f->out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+			uint32_t sz1 = f->out_fmt.fmt.pix_mp.num_planes == 2 ?
+				       f->out_fmt.fmt.pix_mp.plane_fmt[1].sizeimage : 0;
 			for (unsigned int i = 0; i < n; i++) {
 				free(f->out_bufs[i].data);
 				f->out_bufs[i].data = rb->memory == V4L2_MEMORY_MMAP ?
-						      calloc(1, sz) : NULL;
-				f->out_bufs[i].size = sz;
+						      calloc(1, sz0) : NULL;
+				f->out_bufs[i].size = sz0;
+				f->out_bufs[i].plane_size[0] = sz0;
+				f->out_bufs[i].plane_size[1] = sz1;
 				f->out_bufs[i].offset = 0x10000000u | (i << 20);
 				f->out_bufs[i].queued = false;
 				f->out_bufs[i].ready = false;
@@ -1077,9 +1131,13 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 		struct v4l2_buffer *b = arg;
 		if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
 		    b->index < f->nb_out_bufs) {
-			b->length = 1;
-			b->m.planes[0].length = (uint32_t)f->out_bufs[b->index].size;
-			b->m.planes[0].m.mem_offset = f->out_bufs[b->index].offset;
+			unsigned int np = f->out_fmt.fmt.pix_mp.num_planes ?
+					  f->out_fmt.fmt.pix_mp.num_planes : 1;
+			b->length = np;
+			for (unsigned int p = 0; p < np; p++) {
+				b->m.planes[p].length = (uint32_t)f->out_bufs[b->index].plane_size[p];
+				b->m.planes[p].m.mem_offset = f->out_bufs[b->index].offset + (p << 16);
+			}
 			return 0;
 		}
 		if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
@@ -1095,8 +1153,10 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 	case VIDIOC_EXPBUF: {
 		struct v4l2_exportbuffer *eb = arg;
 		assert(eb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-		assert(eb->index < f->nb_out_bufs && eb->plane == 0);
-		eb->fd = create_mock_dmabuf_locked(f->out_bufs[eb->index].size, NULL);
+		unsigned int np = f->out_fmt.fmt.pix_mp.num_planes ?
+				  f->out_fmt.fmt.pix_mp.num_planes : 1;
+		assert(eb->index < f->nb_out_bufs && eb->plane < np);
+		eb->fd = create_mock_dmabuf_locked(f->out_bufs[eb->index].plane_size[eb->plane], NULL);
 		return 0;
 	}
 	case VIDIOC_STREAMON: {
@@ -1117,7 +1177,9 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 				bool is10 = f->hevc_profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
 				uint64_t fs = (uint64_t)ALIGN_UP(f->out_fmt.fmt.pix_mp.width, 16u) *
 					      ALIGN_UP(f->out_fmt.fmt.pix_mp.height, 16u);
-				if ((out_pf == V4L2_PIX_FMT_P010) != is10 ||
+				bool out_is10 = (out_pf == V4L2_PIX_FMT_P010 ||
+						 out_pf == V4L2_PIX_FMT_P010M);
+				if (out_is10 != is10 ||
 				    fs > 8912896ull ||
 				    (f->bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ &&
 				     f->bitrate > 40000000)) {
@@ -1128,7 +1190,8 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 					errno = EINVAL;
 					return -1;
 				}
-			} else if (out_pf == V4L2_PIX_FMT_P010) {
+			} else if (out_pf == V4L2_PIX_FMT_P010 ||
+				   out_pf == V4L2_PIX_FMT_P010M) {
 				errno = EINVAL;
 				return -1;
 			}
@@ -1181,10 +1244,36 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			uint8_t y_sample = 0, uv_sample = 0;
 
 			last_output_memory = b->memory;
-			if (b->memory == V4L2_MEMORY_DMABUF) {
+			if (b->memory == V4L2_MEMORY_DMABUF &&
+			    f->out_fmt.fmt.pix_mp.num_planes == 2) {
+				size_t db0_sz = 0, db1_sz = 0;
+				uint32_t stride1 = f->out_fmt.fmt.pix_mp.plane_fmt[1].bytesperline;
+				uint32_t sizeimage1 = f->out_fmt.fmt.pix_mp.plane_fmt[1].sizeimage;
+				uint8_t *db0 = mock_dmabuf_ptr_locked(b->m.planes[0].m.fd, &db0_sz);
+				uint8_t *db1 = mock_dmabuf_ptr_locked(b->m.planes[1].m.fd, &db1_sz);
+				uint32_t off0 = b->m.planes[0].data_offset;
+				uint32_t off1 = b->m.planes[1].data_offset;
+				assert(b->length == 2);
+				assert((off0 & 63u) == 0 && (off1 & 63u) == 0);
+				assert((stride & 63u) == 0 && (stride1 & 63u) == 0);
+				assert(b->m.planes[0].bytesused == off0 + sizeimage);
+				assert(b->m.planes[1].bytesused == off1 + sizeimage1);
+				assert(b->m.planes[0].length <= db0_sz &&
+				       b->m.planes[0].bytesused <= b->m.planes[0].length);
+				assert(b->m.planes[1].length <= db1_sz &&
+				       b->m.planes[1].bytesused <= b->m.planes[1].length);
+				y_sample = db0[off0];
+				uv_sample = db1[off1];
+				last_dmabuf_data_offset = off0;
+				last_dmabuf_plane_offset[0] = off0;
+				last_dmabuf_plane_offset[1] = off1;
+				last_dmabuf_plane_fd_distinct =
+					(b->m.planes[0].m.fd != b->m.planes[1].m.fd);
+			} else if (b->memory == V4L2_MEMORY_DMABUF) {
 				size_t db_sz = 0;
 				uint8_t *db = mock_dmabuf_ptr_locked(b->m.planes[0].m.fd, &db_sz);
 				uint32_t off = b->m.planes[0].data_offset;
+				assert(b->length == 1);
 				assert((off & 63u) == 0);
 				assert((stride & 63u) == 0);
 				assert(b->m.planes[0].bytesused == off + sizeimage);
@@ -1192,6 +1281,9 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 				y_sample = db[off];
 				uv_sample = db[off + (size_t)stride * height];
 				last_dmabuf_data_offset = off;
+				last_dmabuf_plane_offset[0] = off;
+				last_dmabuf_plane_offset[1] = 0;
+				last_dmabuf_plane_fd_distinct = false;
 			} else {
 				assert(b->memory == V4L2_MEMORY_MMAP);
 				assert(b->m.planes[0].bytesused == sizeimage);
@@ -1236,6 +1328,7 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			return -1;
 		}
 		if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+			assert(b->length == f->out_fmt.fmt.pix_mp.num_planes);
 			for (unsigned int i = 0; i < f->nb_out_bufs; i++) {
 				if (f->out_bufs[i].ready) {
 					f->out_bufs[i].ready = false;
@@ -3336,6 +3429,525 @@ static void test_async_teardown_race(void)
 	assert_no_leaks();
 }
 
+static void test_force_keyframe_gop(void)
+{
+	init_ave_driver();
+
+	/* Part 1: periodic GOP-boundary IDRs skip FORCE_KEY_FRAME while unshifted;
+	 * once a mid-GOP forced IDR succeeds, subsequent IDR requests (including
+	 * ordinal % gop == 0) are sent rather than skipped on non-phase-resetting
+	 * encoders. */
+	VAConfigAttrib attribs[2] = {
+		{ .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
+		{ .type = VAConfigAttribRateControl, .value = VA_RC_VBR },
+	};
+	VAConfigID cfg = VA_INVALID_ID;
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264High, VAEntrypointEncSlice,
+				   attribs, 2, &cfg) == VA_STATUS_SUCCESS);
+
+	VASurfaceID surf = VA_INVALID_SURFACE;
+	assert(g_vt.vaCreateSurfaces(&g_va, 640, 360, VA_RT_FORMAT_YUV420, 1,
+				     &surf) == VA_STATUS_SUCCESS);
+	VAContextID ctx = VA_INVALID_ID;
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	VABufferID coded_id = VA_INVALID_ID;
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+
+	VAEncSequenceParameterBufferH264 seq = { 0 };
+	seq.picture_width_in_mbs = 40;
+	seq.picture_height_in_mbs = 23;
+	seq.intra_period = 3;
+	seq.intra_idr_period = 3;
+	seq.level_idc = 41;
+
+	VAEncPictureParameterBufferH264 pic = { 0 };
+	pic.coded_buf = coded_id;
+	pic.pic_init_qp = 26;
+
+	VAEncSliceParameterBufferH264 sl = { 0 };
+
+	/* Frame 0: initial IDR (count=0).
+	 * Frame 3: natural periodic IDR at ordinal 3 % 3 == 0 (skipped, count=0).
+	 * Frame 4: mid-GOP IDR (sent, sets gop_phase_shifted, count=1).
+	 * Frame 6: subsequent IDR at ordinal 6 % 3 == 0 (sent, count=2).
+	 * Frame 7: subsequent IDR at 4 + 3 (sent, count=3).
+	 * Frame 9: subsequent IDR at ordinal 9 % 3 == 0 (sent, count=4). */
+	for (unsigned int frame = 0; frame <= 9; frame++) {
+		bool want_idr = (frame == 0 || frame == 3 || frame == 4 ||
+				 frame == 6 || frame == 7 || frame == 9);
+		VABufferID bufs[3];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x20 + frame), 0x80);
+		if (frame == 0)
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(seq), 1, &seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		pic.pic_fields.bits.idr_pic_flag = want_idr ? 1 : 0;
+		sl.slice_type = want_idr ? 2 : 0;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(pic), 1, &pic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSliceParameterBufferType,
+					   sizeof(sl), 1, &sl, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		if (frame <= 3)
+			assert(last_ctrl_snapshot.force_keyframe_count == 0);
+		else if (frame < 6)
+			assert(last_ctrl_snapshot.force_keyframe_count == 1);
+		else if (frame == 6)
+			assert(last_ctrl_snapshot.force_keyframe_count == 2);
+		else if (frame < 9)
+			assert(last_ctrl_snapshot.force_keyframe_count == 3);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 4);
+	}
+
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+
+	/* Part 2: -EOPNOTSUPP on mid-GOP FORCE_KEY_FRAME is handled gracefully
+	 * and latched so subsequent mid-GOP requests do not spam the ioctl. */
+	inject_force_keyframe_eopnotsupp = true;
+	last_ctrl_snapshot.force_keyframe_count = 0;
+
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+	seq.intra_period = 30;
+	seq.intra_idr_period = 30;
+	pic.coded_buf = coded_id;
+
+	for (unsigned int frame = 0; frame < 3; frame++) {
+		VABufferID bufs[2];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x40 + frame), 0x90);
+		if (frame == 0)
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(seq), 1, &seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		pic.pic_fields.bits.idr_pic_flag = 1;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(pic), 1, &pic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		if (frame == 0)
+			assert(last_ctrl_snapshot.force_keyframe_count == 0);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 1);
+	}
+
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+
+	/* Part 3: applied_gop_size latches the driver-clamped ctrl.value from
+	 * VIDIOC_S_CTRL(GOP_SIZE), and a mid-stream SPS changing intra_period
+	 * while streaming must not cause FORCE_KEY_FRAME to be skipped. */
+	inject_force_keyframe_eopnotsupp = false;
+	inject_gop_size_clamp = 4;
+	last_ctrl_snapshot.force_keyframe_count = 0;
+
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+	seq.intra_period = 8;
+	seq.intra_idr_period = 8;
+	pic.coded_buf = coded_id;
+
+	/* Frame 0: initial IDR; driver clamps GOP_SIZE 8 -> 4.
+	 * Frame 4: IDR at 4 % 4 == 0 (skipped because clamped GOP is 4, not 8).
+	 * Frame 6: mid-stream SPS sets intra_period=3, and IDR is requested at
+	 *          6 % 3 == 0; must NOT skip because kernel latched GOP 4. */
+	for (unsigned int frame = 0; frame <= 6; frame++) {
+		bool want_idr = (frame == 0 || frame == 4 || frame == 6);
+		VABufferID bufs[3];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x60 + frame), 0xa0);
+		if (frame == 0) {
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(seq), 1, &seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		} else if (frame == 6) {
+			VAEncSequenceParameterBufferH264 new_seq = seq;
+			new_seq.intra_period = 3;
+			new_seq.intra_idr_period = 3;
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(new_seq), 1, &new_seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		}
+		pic.pic_fields.bits.idr_pic_flag = want_idr ? 1 : 0;
+		sl.slice_type = want_idr ? 2 : 0;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(pic), 1, &pic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSliceParameterBufferType,
+					   sizeof(sl), 1, &sl, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		if (frame == 0)
+			assert(last_ctrl_snapshot.gop_size == 4);
+		if (frame < 6)
+			assert(last_ctrl_snapshot.force_keyframe_count == 0);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 1);
+	}
+	inject_gop_size_clamp = 0;
+
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &surf, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+	term_ave_driver();
+	assert_no_leaks();
+}
+
+static void run_one_hevc_frame(VAContextID ctx, VASurfaceID surf,
+			       uint8_t expect_y, uint8_t expect_uv)
+{
+	VABufferID coded_id, pic_id;
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType, 65536, 1, NULL,
+				   &coded_id) == VA_STATUS_SUCCESS);
+	VAEncPictureParameterBufferHEVC pic = {
+		.coded_buf = coded_id,
+		.pic_fields.bits.idr_pic_flag = 1,
+	};
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+				   sizeof(pic), 1, &pic, &pic_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaRenderPicture(&g_va, ctx, &pic_id, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+
+	VACodedBufferSegment *seg = NULL;
+	assert(g_vt.vaMapBuffer(&g_va, coded_id, (void **)&seg) == VA_STATUS_SUCCESS);
+	const uint8_t *bs = seg->buf;
+	assert(bs[6] == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10);
+	assert(bs[28] == expect_y && bs[29] == expect_uv);
+	assert(g_vt.vaUnmapBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+
+	assert(g_vt.vaDestroyBuffer(&g_va, pic_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+}
+
+static void test_dmabuf_mplane(void)
+{
+	const uint32_t w = 1920, h = 1080, aligned_h = 1088;
+	const uint32_t nv12_stride = 1920;
+	const uint32_t p010_stride = 3840;
+
+	/* Part 1: kernel advertises NV12M and P010M */
+	mock_advertise_mplane = true;
+	init_ave_driver();
+
+	VAConfigID cfg_h264, cfg_hevc10;
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264Main, VAEntrypointEncSlice,
+				   NULL, 0, &cfg_h264) == VA_STATUS_SUCCESS);
+	VAConfigAttrib hevc10_attrs[] = {
+		{ .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420_10 },
+	};
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileHEVCMain10, VAEntrypointEncSlice,
+				   hevc10_attrs, 1, &cfg_hevc10) == VA_STATUS_SUCCESS);
+
+	/* (a) 1920x1080 NV12 with 1088-padded UV offset -> 2-plane NV12M zero-copy */
+	uint32_t nv12_uv_off = nv12_stride * aligned_h;
+	size_t nv12_sz = (size_t)nv12_uv_off + (size_t)nv12_stride * (aligned_h / 2u);
+	int fd1 = create_mock_dmabuf(nv12_sz, NULL);
+	uint8_t *p1 = mock_dmabuf_ptr(fd1, NULL);
+	memset(p1, 0x31, (size_t)nv12_stride * h);
+	memset(p1 + nv12_uv_off, 0x42, (size_t)nv12_stride * (h / 2u));
+	VADRMPRIMESurfaceDescriptor d1 = {
+		.fourcc = VA_FOURCC_NV12,
+		.width = w, .height = h,
+		.num_objects = 1,
+		.objects = { { .fd = fd1, .size = (uint32_t)nv12_sz,
+			       .drm_format_modifier = DRM_FORMAT_MOD_LINEAR } },
+		.num_layers = 1,
+		.layers = { {
+			.drm_format = DRM_FORMAT_NV12, .num_planes = 2,
+			.object_index = { 0, 0 },
+			.offset = { 0, nv12_uv_off },
+			.pitch = { nv12_stride, nv12_stride },
+		} },
+	};
+	VASurfaceAttrib sa[2] = {
+		{ .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+		  .value = { .type = VAGenericValueTypeInteger,
+			     .value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } },
+		{ .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+		  .value = { .type = VAGenericValueTypePointer, .value.p = &d1 } },
+	};
+	VASurfaceID s1;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, w, h, &s1, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd1) == 0);
+	VAContextID ctx;
+	assert(g_vt.vaCreateContext(&g_va, cfg_h264, (int)w, (int)h, 0, &s1, 1, &ctx) == VA_STATUS_SUCCESS);
+	run_one_h264_frame(ctx, s1, 0x31, 0x42);
+	assert(last_output_memory == V4L2_MEMORY_DMABUF);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_NV12M);
+	assert(last_output_num_planes == 2);
+	assert(last_dmabuf_plane_offset[0] == 0);
+	assert(last_dmabuf_plane_offset[1] == nv12_uv_off);
+	assert(!last_dmabuf_plane_fd_distinct);
+
+	/* Mid-stream mismatched stride on active NV12M session -> 2-plane bounce */
+	uint32_t bad_stride = nv12_stride + 128u;
+	size_t bad_sz = (size_t)bad_stride * aligned_h * 3u / 2u;
+	int fd_bad = create_mock_dmabuf(bad_sz, NULL);
+	uint8_t *p_bad = mock_dmabuf_ptr(fd_bad, NULL);
+	memset(p_bad, 0x53, (size_t)bad_stride * h);
+	memset(p_bad + (size_t)bad_stride * aligned_h, 0x64, (size_t)bad_stride * (h / 2u));
+	VADRMPRIMESurfaceDescriptor d_bad = {
+		.fourcc = VA_FOURCC_NV12,
+		.width = w, .height = h,
+		.num_objects = 1,
+		.objects = { { .fd = fd_bad, .size = (uint32_t)bad_sz,
+			       .drm_format_modifier = DRM_FORMAT_MOD_LINEAR } },
+		.num_layers = 1,
+		.layers = { {
+			.drm_format = DRM_FORMAT_NV12, .num_planes = 2,
+			.object_index = { 0, 0 },
+			.offset = { 0, bad_stride * aligned_h },
+			.pitch = { bad_stride, bad_stride },
+		} },
+	};
+	sa[1].value.value.p = &d_bad;
+	VASurfaceID s_bad;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, w, h, &s_bad, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd_bad) == 0);
+	run_one_h264_frame(ctx, s_bad, 0x53, 0x64);
+	assert(last_output_memory == V4L2_MEMORY_DMABUF);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_NV12M);
+	assert(last_output_num_planes == 2);
+	assert(last_dmabuf_plane_fd_distinct);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s_bad, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s1, 1) == VA_STATUS_SUCCESS);
+
+	/* (b) 1920x1080 P010 with 1088-padded UV offset -> 2-plane P010M zero-copy + mid-stream P010M bounce */
+	uint32_t p010_uv_off = p010_stride * aligned_h;
+	size_t p010_sz = (size_t)p010_uv_off + (size_t)p010_stride * (aligned_h / 2u);
+	int fd2 = create_mock_dmabuf(p010_sz, NULL);
+	uint8_t *p2 = mock_dmabuf_ptr(fd2, NULL);
+	memset(p2, 0x71, (size_t)p010_stride * h);
+	memset(p2 + p010_uv_off, 0x82, (size_t)p010_stride * (h / 2u));
+	VADRMPRIMESurfaceDescriptor d2 = {
+		.fourcc = VA_FOURCC_P010,
+		.width = w, .height = h,
+		.num_objects = 1,
+		.objects = { { .fd = fd2, .size = (uint32_t)p010_sz,
+			       .drm_format_modifier = DRM_FORMAT_MOD_LINEAR } },
+		.num_layers = 1,
+		.layers = { {
+			.drm_format = DRM_FORMAT_P010, .num_planes = 2,
+			.object_index = { 0, 0 },
+			.offset = { 0, p010_uv_off },
+			.pitch = { p010_stride, p010_stride },
+		} },
+	};
+	sa[1].value.value.p = &d2;
+	VASurfaceID s2;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420_10, w, h, &s2, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd2) == 0);
+	assert(g_vt.vaCreateContext(&g_va, cfg_hevc10, (int)w, (int)h, 0, &s2, 1, &ctx) == VA_STATUS_SUCCESS);
+	run_one_hevc_frame(ctx, s2, 0x71, 0x82);
+	assert(last_output_memory == V4L2_MEMORY_DMABUF);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_P010M);
+	assert(last_output_num_planes == 2);
+	assert(last_dmabuf_plane_offset[0] == 0);
+	assert(last_dmabuf_plane_offset[1] == p010_uv_off);
+
+	/* Mid-stream P010M bounce requires S_FMT(CAPTURE=HEVC) before S_FMT(OUTPUT=P010M). */
+	uint32_t p010_bad_stride = p010_stride + 128u;
+	size_t p010_bad_sz = (size_t)p010_bad_stride * aligned_h * 3u / 2u;
+	int fd2_bad = create_mock_dmabuf(p010_bad_sz, NULL);
+	uint8_t *p2_bad = mock_dmabuf_ptr(fd2_bad, NULL);
+	memset(p2_bad, 0x77, (size_t)p010_bad_stride * h);
+	memset(p2_bad + (size_t)p010_bad_stride * aligned_h, 0x88,
+	       (size_t)p010_bad_stride * (h / 2u));
+	VADRMPRIMESurfaceDescriptor d2_bad = {
+		.fourcc = VA_FOURCC_P010,
+		.width = w, .height = h,
+		.num_objects = 1,
+		.objects = { { .fd = fd2_bad, .size = (uint32_t)p010_bad_sz,
+			       .drm_format_modifier = DRM_FORMAT_MOD_LINEAR } },
+		.num_layers = 1,
+		.layers = { {
+			.drm_format = DRM_FORMAT_P010, .num_planes = 2,
+			.object_index = { 0, 0 },
+			.offset = { 0, p010_bad_stride * aligned_h },
+			.pitch = { p010_bad_stride, p010_bad_stride },
+		} },
+	};
+	sa[1].value.value.p = &d2_bad;
+	VASurfaceID s2_bad;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420_10, w, h, &s2_bad, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd2_bad) == 0);
+	run_one_hevc_frame(ctx, s2_bad, 0x77, 0x88);
+	assert(last_output_memory == V4L2_MEMORY_DMABUF);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_P010M);
+	assert(last_output_num_planes == 2);
+	assert(last_dmabuf_plane_fd_distinct);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s2_bad, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s2, 1) == VA_STATUS_SUCCESS);
+
+	/* (c) Separate 2-fd NV12 -> 2-plane NV12M zero-copy with distinct fds */
+	size_t y_sz = (size_t)nv12_stride * aligned_h;
+	size_t uv_sz = (size_t)nv12_stride * (aligned_h / 2u);
+	int fd_y = create_mock_dmabuf(y_sz, NULL);
+	int fd_uv = create_mock_dmabuf(uv_sz, NULL);
+	memset(mock_dmabuf_ptr(fd_y, NULL), 0x93, y_sz);
+	memset(mock_dmabuf_ptr(fd_uv, NULL), 0xa4, uv_sz);
+	VADRMPRIMESurfaceDescriptor d3 = {
+		.fourcc = VA_FOURCC_NV12,
+		.width = w, .height = h,
+		.num_objects = 2,
+		.objects = {
+			{ .fd = fd_y, .size = (uint32_t)y_sz, .drm_format_modifier = DRM_FORMAT_MOD_LINEAR },
+			{ .fd = fd_uv, .size = (uint32_t)uv_sz, .drm_format_modifier = DRM_FORMAT_MOD_LINEAR },
+		},
+		.num_layers = 1,
+		.layers = { {
+			.drm_format = DRM_FORMAT_NV12, .num_planes = 2,
+			.object_index = { 0, 1 },
+			.offset = { 0, 0 },
+			.pitch = { nv12_stride, nv12_stride },
+		} },
+	};
+	sa[1].value.value.p = &d3;
+	VASurfaceID s3;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, w, h, &s3, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd_y) == 0 && close(fd_uv) == 0);
+	assert(g_vt.vaCreateContext(&g_va, cfg_h264, (int)w, (int)h, 0, &s3, 1, &ctx) == VA_STATUS_SUCCESS);
+	run_one_h264_frame(ctx, s3, 0x93, 0xa4);
+	assert(last_output_memory == V4L2_MEMORY_DMABUF);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_NV12M);
+	assert(last_output_num_planes == 2);
+	assert(last_dmabuf_plane_offset[0] == 0 && last_dmabuf_plane_offset[1] == 0);
+	assert(last_dmabuf_plane_fd_distinct);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s3, 1) == VA_STATUS_SUCCESS);
+
+	/* (d) Same-FD overlapping Y/UV planes -> rejected for NV12M, falls back to MMAP */
+	uint32_t ov_uv_off = nv12_stride * (h - 4u);
+	int fd_ov = create_mock_dmabuf(nv12_sz, NULL);
+	uint8_t *p_ov = mock_dmabuf_ptr(fd_ov, NULL);
+	memset(p_ov, 0x22, (size_t)nv12_stride * h);
+	memset(p_ov + ov_uv_off, 0x33, (size_t)nv12_stride * (h / 2u));
+	VADRMPRIMESurfaceDescriptor d_ov = {
+		.fourcc = VA_FOURCC_NV12,
+		.width = w, .height = h,
+		.num_objects = 1,
+		.objects = { { .fd = fd_ov, .size = (uint32_t)nv12_sz,
+			       .drm_format_modifier = DRM_FORMAT_MOD_LINEAR } },
+		.num_layers = 1,
+		.layers = { {
+			.drm_format = DRM_FORMAT_NV12, .num_planes = 2,
+			.object_index = { 0, 0 },
+			.offset = { 0, ov_uv_off },
+			.pitch = { nv12_stride, nv12_stride },
+		} },
+	};
+	sa[1].value.value.p = &d_ov;
+	VASurfaceID s_ov;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, w, h, &s_ov, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd_ov) == 0);
+	assert(g_vt.vaCreateContext(&g_va, cfg_h264, (int)w, (int)h, 0, &s_ov, 1, &ctx) == VA_STATUS_SUCCESS);
+	run_one_h264_frame(ctx, s_ov, 0x22, 0x33);
+	assert(last_output_memory == V4L2_MEMORY_MMAP);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_NV12);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s_ov, 1) == VA_STATUS_SUCCESS);
+
+	/* (e) Contiguous 1920x1080 NV12 -> keeps single-plane NV12 DMABUF */
+	int fd4 = create_mock_dmabuf(nv12_sz, NULL);
+	uint8_t *p4 = mock_dmabuf_ptr(fd4, NULL);
+	memset(p4, 0xb5, (size_t)nv12_stride * h);
+	memset(p4 + (size_t)nv12_stride * h, 0xc6, (size_t)nv12_stride * (h / 2u));
+	VADRMPRIMESurfaceDescriptor d4 = {
+		.fourcc = VA_FOURCC_NV12,
+		.width = w, .height = h,
+		.num_objects = 1,
+		.objects = { { .fd = fd4, .size = (uint32_t)nv12_sz,
+			       .drm_format_modifier = DRM_FORMAT_MOD_LINEAR } },
+		.num_layers = 1,
+		.layers = { {
+			.drm_format = DRM_FORMAT_NV12, .num_planes = 2,
+			.object_index = { 0, 0 },
+			.offset = { 0, nv12_stride * h },
+			.pitch = { nv12_stride, nv12_stride },
+		} },
+	};
+	sa[1].value.value.p = &d4;
+	VASurfaceID s4;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, w, h, &s4, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd4) == 0);
+	assert(g_vt.vaCreateContext(&g_va, cfg_h264, (int)w, (int)h, 0, &s4, 1, &ctx) == VA_STATUS_SUCCESS);
+	run_one_h264_frame(ctx, s4, 0xb5, 0xc6);
+	assert(last_output_memory == V4L2_MEMORY_DMABUF);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_NV12);
+	assert(last_output_num_planes == 1);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s4, 1) == VA_STATUS_SUCCESS);
+
+	assert(g_vt.vaDestroyConfig(&g_va, cfg_hevc10) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg_h264) == VA_STATUS_SUCCESS);
+	term_ave_driver();
+	assert_no_leaks();
+
+	/* Part 2: kernel does NOT advertise NV12M -> 1088-padded NV12 falls back to MMAP */
+	mock_reset();
+	mock_advertise_mplane = false;
+	init_ave_driver();
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264Main, VAEntrypointEncSlice,
+				   NULL, 0, &cfg_h264) == VA_STATUS_SUCCESS);
+	int fd5 = create_mock_dmabuf(nv12_sz, NULL);
+	uint8_t *p5 = mock_dmabuf_ptr(fd5, NULL);
+	memset(p5, 0xd7, (size_t)nv12_stride * h);
+	memset(p5 + nv12_uv_off, 0xe8, (size_t)nv12_stride * (h / 2u));
+	d1.objects[0].fd = fd5;
+	sa[1].value.value.p = &d1;
+	VASurfaceID s5;
+	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, w, h, &s5, 1, sa, 2) == VA_STATUS_SUCCESS);
+	assert(close(fd5) == 0);
+	assert(g_vt.vaCreateContext(&g_va, cfg_h264, (int)w, (int)h, 0, &s5, 1, &ctx) == VA_STATUS_SUCCESS);
+	run_one_h264_frame(ctx, s5, 0xd7, 0xe8);
+	assert(last_output_memory == V4L2_MEMORY_MMAP);
+	assert(last_output_pixfmt == V4L2_PIX_FMT_NV12);
+	assert(last_output_num_planes == 1);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &s5, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg_h264) == VA_STATUS_SUCCESS);
+	term_ave_driver();
+	assert_no_leaks();
+}
+
 int main(int argc, char **argv)
 {
 	struct rlimit core = { 0, 0 };
@@ -3376,6 +3988,10 @@ int main(int argc, char **argv)
 		test_rc_qp();
 	else if (!strcmp(t, "concurrency-uaf"))
 		test_concurrency_uaf();
+	else if (!strcmp(t, "force-keyframe-gop"))
+		test_force_keyframe_gop();
+	else if (!strcmp(t, "dmabuf-mplane"))
+		test_dmabuf_mplane();
 	else
 		assert(!"unknown ave-encode test case");
 
