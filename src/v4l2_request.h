@@ -357,6 +357,10 @@ struct v4l2r_frame_view {
 /* Allocate standalone backing sized like the surface itself. */
 VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 				     struct v4l2r_surface *surface);
+/* Allocate linear (non-Interchange) standalone backing for CPU image,
+ * writable export, or stateful encode use. */
+VAStatus v4l2r_surface_alloc_linear_backing(struct v4l2r_driver *drv,
+					    struct v4l2r_surface *surface);
 struct v4l2r_context;
 /* Allocate standalone backing with the negotiated CAPTURE format of ctx. */
 VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,

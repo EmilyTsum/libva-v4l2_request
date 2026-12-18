@@ -2227,6 +2227,16 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 			return status;
 	}
 
+	/* Unbound surfaces used directly for encode must get linear NV12/P010
+	 * backing rather than Apple Interchange AX12/AX03. */
+	if (!src->backing && (!src->ctx || src->capture_index < 0)) {
+		if (!(src->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_DECODER))
+			src->usage_hint |= VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER;
+		status = v4l2r_surface_alloc_linear_backing(drv, src);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
+
 	/* First resolve without forcing mmap so a DMABUF zero-copy surface
 	 * never pays for a CPU mapping. */
 	status = v4l2r_surface_view(drv, src, false, &view);

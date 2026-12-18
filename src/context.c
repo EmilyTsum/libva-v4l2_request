@@ -1418,6 +1418,18 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 		if (status != VA_STATUS_SUCCESS)
 			goto fail;
 
+		if (render_targets && num_render_targets > 0) {
+			for (int i = 0; i < num_render_targets; i++) {
+				struct v4l2r_surface *s =
+					V4L2R_SURFACE_GET(drv, render_targets[i]);
+
+				if (s && !(s->usage_hint &
+					   VA_SURFACE_ATTRIB_USAGE_HINT_DECODER))
+					s->usage_hint |=
+						VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER;
+			}
+		}
+
 		*context_id = id;
 		return VA_STATUS_SUCCESS;
 	}
