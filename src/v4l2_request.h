@@ -778,6 +778,8 @@ struct v4l2r_enc {
 	VABufferID coded_buf_id;
 	bool have_pic_param;
 	bool force_keyframe;
+	bool force_keyframe_unsupported;
+	uint64_t last_idr_frame;
 	uint8_t last_picture;
 	int32_t pic_init_qp;
 	int32_t slice_qp_delta;

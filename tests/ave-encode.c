@@ -169,6 +169,7 @@ static bool inject_poll_timeout;
 static bool inject_bframes_reject;
 static bool inject_filler;
 static bool inject_sfmt_clamp_height;
+static bool inject_force_keyframe_eopnotsupp;
 static bool fast_clock;
 static uint64_t mock_clock_ns;
 
@@ -216,6 +217,7 @@ static void mock_reset(void)
 	inject_bframes_reject = false;
 	inject_filler = false;
 	inject_sfmt_clamp_height = false;
+	inject_force_keyframe_eopnotsupp = false;
 	fast_clock = false;
 	mock_clock_ns = 1000000000ull;
 	poll_waiting_count = 0;
@@ -996,8 +998,12 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			f->constant_quality = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
-			f->force_keyframe_next = true;
 			f->force_keyframe_count++;
+			if (inject_force_keyframe_eopnotsupp) {
+				errno = EOPNOTSUPP;
+				return -1;
+			}
+			f->force_keyframe_next = true;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
 			f->h264_profile = c->value;
@@ -3336,6 +3342,133 @@ static void test_async_teardown_race(void)
 	assert_no_leaks();
 }
 
+static void test_force_keyframe_gop(void)
+{
+	init_ave_driver();
+
+	/* Part 1: periodic GOP-boundary IDRs skip FORCE_KEY_FRAME, while
+	 * mid-GOP forced IDRs still send it and reset the GOP phase. */
+	VAConfigAttrib attribs[2] = {
+		{ .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
+		{ .type = VAConfigAttribRateControl, .value = VA_RC_VBR },
+	};
+	VAConfigID cfg = VA_INVALID_ID;
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264High, VAEntrypointEncSlice,
+				   attribs, 2, &cfg) == VA_STATUS_SUCCESS);
+
+	VASurfaceID surf = VA_INVALID_SURFACE;
+	assert(g_vt.vaCreateSurfaces(&g_va, 640, 360, VA_RT_FORMAT_YUV420, 1,
+				     &surf) == VA_STATUS_SUCCESS);
+	VAContextID ctx = VA_INVALID_ID;
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	VABufferID coded_id = VA_INVALID_ID;
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+
+	VAEncSequenceParameterBufferH264 seq = { 0 };
+	seq.picture_width_in_mbs = 40;
+	seq.picture_height_in_mbs = 23;
+	seq.intra_period = 3;
+	seq.intra_idr_period = 3;
+	seq.level_idc = 41;
+
+	VAEncPictureParameterBufferH264 pic = { 0 };
+	pic.coded_buf = coded_id;
+	pic.pic_init_qp = 26;
+
+	VAEncSliceParameterBufferH264 sl = { 0 };
+
+	/* Frame 0: initial IDR (last_idr=0, count=0).
+	 * Frame 3: natural periodic IDR at +3 (skipped, last_idr=3, count=0).
+	 * Frame 4: mid-GOP IDR at +1 (sent, last_idr=4, count=1).
+	 * Frame 6: mid-GOP IDR at +2 since last_idr=4 (sent, last_idr=6, count=2).
+	 * Frame 9: natural periodic IDR at +3 since last_idr=6 (skipped, count=2). */
+	for (unsigned int frame = 0; frame <= 9; frame++) {
+		bool want_idr = (frame == 0 || frame == 3 || frame == 4 ||
+				 frame == 6 || frame == 9);
+		VABufferID bufs[3];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x20 + frame), 0x80);
+		if (frame == 0)
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(seq), 1, &seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		pic.pic_fields.bits.idr_pic_flag = want_idr ? 1 : 0;
+		sl.slice_type = want_idr ? 2 : 0;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(pic), 1, &pic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSliceParameterBufferType,
+					   sizeof(sl), 1, &sl, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		if (frame <= 3)
+			assert(last_ctrl_snapshot.force_keyframe_count == 0);
+		else if (frame < 6)
+			assert(last_ctrl_snapshot.force_keyframe_count == 1);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 2);
+	}
+
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+
+	/* Part 2: -EOPNOTSUPP on mid-GOP FORCE_KEY_FRAME is handled gracefully
+	 * and latched so subsequent mid-GOP requests do not spam the ioctl. */
+	inject_force_keyframe_eopnotsupp = true;
+	last_ctrl_snapshot.force_keyframe_count = 0;
+
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+	seq.intra_period = 30;
+	seq.intra_idr_period = 30;
+	pic.coded_buf = coded_id;
+
+	for (unsigned int frame = 0; frame < 3; frame++) {
+		VABufferID bufs[2];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x40 + frame), 0x90);
+		if (frame == 0)
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(seq), 1, &seq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		pic.pic_fields.bits.idr_pic_flag = 1;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(pic), 1, &pic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		if (frame == 0)
+			assert(last_ctrl_snapshot.force_keyframe_count == 0);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 1);
+	}
+
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &surf, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+	term_ave_driver();
+	assert_no_leaks();
+}
+
 int main(int argc, char **argv)
 {
 	struct rlimit core = { 0, 0 };
@@ -3376,6 +3509,8 @@ int main(int argc, char **argv)
 		test_rc_qp();
 	else if (!strcmp(t, "concurrency-uaf"))
 		test_concurrency_uaf();
+	else if (!strcmp(t, "force-keyframe-gop"))
+		test_force_keyframe_gop();
 	else
 		assert(!"unknown ave-encode test case");
 

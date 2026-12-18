@@ -912,6 +912,8 @@ static void enc_stop_and_close(struct v4l2r_driver *drv,
 		ioctl(enc->fd, VIDIOC_STREAMOFF, &cap_type);
 	}
 	enc->streaming = false;
+	enc->force_keyframe_unsupported = false;
+	enc->last_idr_frame = 0;
 	enc_unmap_queues(enc);
 	enc_free_dmabuf_bounce(enc);
 	if (enc->fd >= 0) {
@@ -2384,10 +2386,26 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 					 (int32_t)br) == 0)
 				enc->last_applied_bitrate = br;
 		}
-		if (enc->force_keyframe && enc->frame_count > 0)
-			(void)enc_set_ctrl(enc->fd,
-					   V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
-					   0);
+		bool periodic_idr = enc->gop_size > 0 &&
+			enc->gop_size != V4L2R_ENC_GOP_OPEN &&
+			((enc->frame_count - enc->last_idr_frame) % enc->gop_size) == 0;
+		if (enc->force_keyframe && enc->frame_count > 0 &&
+		    !enc->force_keyframe_unsupported && !periodic_idr) {
+			int fk_ret = enc_set_ctrl(
+				enc->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0);
+			if (fk_ret == 0) {
+				enc->last_idr_frame = enc->frame_count;
+			} else if (fk_ret == -EOPNOTSUPP || fk_ret == -ENOTTY) {
+				enc->force_keyframe_unsupported = true;
+				v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO,
+					   V4L2R_DIAG_UNSUPPORTED,
+					   "enc-force-keyframe", fk_ret,
+					   "V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME unsupported; "
+					   "skipping further mid-GOP keyframe requests");
+			}
+		} else if (periodic_idr) {
+			enc->last_idr_frame = enc->frame_count;
+		}
 	}
 
 	/* Advance ring indices only once all pre-QBUF checks have passed. */
