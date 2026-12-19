@@ -2687,8 +2687,12 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
 		return status;
 
 	status = fill_prime_descriptor(&view, flags, descriptor);
-	if (status == VA_STATUS_SUCCESS && surface->backing)
-		surface->backing->exported = true;
+	if (status == VA_STATUS_SUCCESS) {
+		pthread_mutex_lock(&drv->mutex);
+		if (surface->backing)
+			surface->backing->exported = true;
+		pthread_mutex_unlock(&drv->mutex);
+	}
 	return status;
 }
 
