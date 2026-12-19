@@ -751,6 +751,8 @@ struct v4l2r_enc {
 	uint32_t bitrate;
 	uint32_t bitrate_peak;
 	uint32_t last_applied_bitrate;
+	uint32_t last_rejected_bitrate;
+	bool bitrate_unsupported;
 	bool have_rc_bitrate;
 	/* Drop the filler data the encoder pads CBR frames with
 	 * (VAEncMiscParameterRateControl.rc_flags.disable_bit_stuffing). */
