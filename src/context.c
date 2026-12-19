@@ -306,8 +306,13 @@ static bool capture_monochrome(struct v4l2r_context *ctx,
 /* See v4l2r_av1_keeps_linear(). */
 static bool capture_av1_linear(struct v4l2r_context *ctx)
 {
+#if HAVE_V4L2_CTRL_AV1
 	return ctx->codec && ctx->codec->pixelformat == V4L2_PIX_FMT_AV1_FRAME &&
 	       v4l2r_av1_keeps_linear(ctx->picture_width, ctx->picture_height);
+#else
+	(void)ctx;
+	return false;
+#endif
 }
 
 static bool capture_av1_superres(struct v4l2r_context *ctx)
