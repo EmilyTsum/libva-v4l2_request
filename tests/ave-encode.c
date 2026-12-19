@@ -117,6 +117,7 @@ struct mock_fd {
 	int32_t b_frames;
 	int32_t header_mode;
 	int32_t gop_size;
+	unsigned int bitrate_writes;
 	int32_t bitrate_mode;
 	int32_t bitrate;
 	int32_t bitrate_peak;
@@ -172,6 +173,8 @@ static int inject_qbuf_errno;
 static bool inject_cap_error_flag;
 static bool inject_poll_timeout;
 static bool inject_bframes_reject;
+static int inject_bitrate_errno;
+static bool inject_bitrate_persist;
 static bool inject_filler;
 static bool inject_sfmt_clamp_height;
 static bool inject_force_keyframe_eopnotsupp;
@@ -1033,6 +1036,13 @@ static int ave_ioctl(struct mock_fd *f, unsigned long req, void *arg)
 			f->bitrate_mode = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_BITRATE:
+			f->bitrate_writes++;
+			if (inject_bitrate_errno) {
+				errno = inject_bitrate_errno;
+				if (!inject_bitrate_persist)
+					inject_bitrate_errno = 0;
+				return -1;
+			}
 			f->bitrate = c->value;
 			return 0;
 		case V4L2_CID_MPEG_VIDEO_BITRATE_PEAK:
@@ -3028,6 +3038,142 @@ static void test_modifiers_prime(void)
 	assert_no_leaks();
 }
 
+static void check_startup_bitrate(VASurfaceID surf, uint32_t mode, int error,
+				  bool persist)
+{
+	VAConfigAttrib attr = { .type = VAConfigAttribRateControl, .value = mode };
+	VAConfigID cfg;
+	VAContextID ctx;
+	VABufferID coded, bufs[2];
+	VAEncSequenceParameterBufferH264 seq = { .bits_per_second = 6000000 };
+
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264High, VAEntrypointEncSlice,
+				   &attr, 1, &cfg) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, 0, &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType, 65536, 1,
+				   NULL, &coded) == VA_STATUS_SUCCESS);
+	VAEncPictureParameterBufferH264 pic = {
+		.coded_buf = coded,
+		.pic_fields.bits.idr_pic_flag = 1,
+	};
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSequenceParameterBufferType,
+				   sizeof(seq), 1, &seq, &bufs[0]) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+				   sizeof(pic), 1, &pic, &bufs[1]) == VA_STATUS_SUCCESS);
+
+	inject_bitrate_errno = error;
+	inject_bitrate_persist = persist;
+	for (int frame = 0; frame < 3; frame++) {
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, 2) == VA_STATUS_SUCCESS);
+		VAStatus status = g_vt.vaEndPicture(&g_va, ctx);
+		if (error == EIO) {
+			assert(status == VA_STATUS_ERROR_OPERATION_FAILED);
+			assert(!inject_bitrate_errno);
+			break;
+		}
+		assert(status == VA_STATUS_SUCCESS);
+		check_coded(coded, 0x11, 0x22);
+		if (error == 0) {
+			assert(last_ctrl_snapshot.bitrate == 6000000);
+			assert(last_ctrl_snapshot.bitrate_writes == 1u);
+		} else if (error == ENOTTY || error == EOPNOTSUPP) {
+			assert(last_ctrl_snapshot.bitrate == 4000000);
+			assert(last_ctrl_snapshot.bitrate_writes == 1u);
+		} else if (persist) {
+			/* Persistent EINVAL is bounded to startup plus one live retry. */
+			assert(last_ctrl_snapshot.bitrate == 4000000);
+			assert(last_ctrl_snapshot.bitrate_writes == (frame == 0 ? 1u : 2u));
+		} else {
+			/* Startup-only EINVAL leaves rate uncached and applies on frame 1. */
+			assert(last_ctrl_snapshot.bitrate == (frame == 0 ? 4000000 : 6000000));
+			assert(last_ctrl_snapshot.bitrate_writes == (frame == 0 ? 1u : 2u));
+		}
+	}
+	inject_bitrate_errno = 0;
+	inject_bitrate_persist = false;
+
+	assert(g_vt.vaDestroyBuffer(&g_va, bufs[0]) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, bufs[1]) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, coded) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+}
+
+static void check_live_bitrate_einval_recovery(VASurfaceID surf)
+{
+	VAConfigAttrib attr = { .type = VAConfigAttribRateControl, .value = VA_RC_CBR };
+	VAConfigID cfg;
+	VAContextID ctx;
+	VABufferID coded, seq_id, pic_id, rc_id;
+	VAEncSequenceParameterBufferH264 seq = { .bits_per_second = 6000000 };
+	VAEncMiscParameterBuffer *misc;
+	VAEncMiscParameterRateControl *rc;
+	unsigned char rc_buf[sizeof(*misc) + sizeof(*rc)];
+
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileH264High, VAEntrypointEncSlice,
+				   &attr, 1, &cfg) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateContext(&g_va, cfg, 640, 360, 0, &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType, 65536, 1,
+				   NULL, &coded) == VA_STATUS_SUCCESS);
+	VAEncPictureParameterBufferH264 pic = {
+		.coded_buf = coded,
+		.pic_fields.bits.idr_pic_flag = 1,
+	};
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSequenceParameterBufferType,
+				   sizeof(seq), 1, &seq, &seq_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+				   sizeof(pic), 1, &pic, &pic_id) == VA_STATUS_SUCCESS);
+
+	/* Frame 0: startup succeeds at 6 Mbps. */
+	VABufferID start_bufs[2] = { seq_id, pic_id };
+	assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaRenderPicture(&g_va, ctx, start_bufs, 2) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(last_ctrl_snapshot.bitrate == 6000000);
+	assert(last_ctrl_snapshot.bitrate_writes == 1u);
+
+	/* Frame 1: live 9 Mbps rejected with EINVAL; Frame 2: same 9 Mbps not spammed. */
+	memset(rc_buf, 0, sizeof(rc_buf));
+	misc = (VAEncMiscParameterBuffer *)rc_buf;
+	misc->type = VAEncMiscParameterTypeRateControl;
+	rc = (VAEncMiscParameterRateControl *)misc->data;
+	rc->bits_per_second = 9000000;
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncMiscParameterBufferType,
+				   sizeof(rc_buf), 1, rc_buf, &rc_id) == VA_STATUS_SUCCESS);
+	VABufferID rc_bufs[2] = { rc_id, pic_id };
+	inject_bitrate_errno = EINVAL;
+	inject_bitrate_persist = true;
+	for (int f = 0; f < 2; f++) {
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, rc_bufs, 2) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(last_ctrl_snapshot.bitrate == 6000000);
+		assert(last_ctrl_snapshot.bitrate_writes == 2u);
+	}
+	assert(g_vt.vaDestroyBuffer(&g_va, rc_id) == VA_STATUS_SUCCESS);
+
+	/* Frame 3: subsequent valid 7 Mbps change still succeeds. */
+	inject_bitrate_errno = 0;
+	inject_bitrate_persist = false;
+	rc->bits_per_second = 7000000;
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncMiscParameterBufferType,
+				   sizeof(rc_buf), 1, rc_buf, &rc_id) == VA_STATUS_SUCCESS);
+	rc_bufs[0] = rc_id;
+	assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaRenderPicture(&g_va, ctx, rc_bufs, 2) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(last_ctrl_snapshot.bitrate == 7000000);
+	assert(last_ctrl_snapshot.bitrate_writes == 3u);
+
+	assert(g_vt.vaDestroyBuffer(&g_va, rc_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, seq_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, pic_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyBuffer(&g_va, coded) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+}
+
 static void test_rc_qp(void)
 {
 	init_ave_driver();
@@ -3045,6 +3191,17 @@ static void test_rc_qp(void)
 	assert(g_vt.vaCreateSurfaces2(&g_va, VA_RT_FORMAT_YUV420, 640, 360,
 				      &surf, 1, NULL, 0) == VA_STATUS_SUCCESS);
 	fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360, 0x11, 0x22);
+
+	check_startup_bitrate(surf, VA_RC_CBR, ENOTTY, true);
+	check_startup_bitrate(surf, VA_RC_VBR, EOPNOTSUPP, true);
+	check_startup_bitrate(surf, VA_RC_VBR, EINVAL, true);
+	check_startup_bitrate(surf, VA_RC_CBR, EINVAL, false);
+	check_startup_bitrate(surf, VA_RC_VBR, EINVAL, false);
+	check_startup_bitrate(surf, VA_RC_CBR, 0, false);
+	check_startup_bitrate(surf, VA_RC_VBR, 0, false);
+	check_startup_bitrate(surf, VA_RC_CBR, EIO, false);
+	check_startup_bitrate(surf, VA_RC_VBR, EIO, false);
+	check_live_bitrate_einval_recovery(surf);
 
 	VAContextID ctx;
 	assert(g_vt.vaCreateContext(&g_va, cfg_vbr, 640, 360, 0, &surf, 1, &ctx) == VA_STATUS_SUCCESS);

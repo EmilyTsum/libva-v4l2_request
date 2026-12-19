@@ -927,6 +927,9 @@ static void enc_stop_and_close(struct v4l2r_driver *drv,
 	}
 	enc->streaming = false;
 	enc->output_two_plane = false;
+	enc->last_applied_bitrate = 0;
+	enc->last_rejected_bitrate = 0;
+	enc->bitrate_unsupported = false;
 	enc->applied_gop_size = 0;
 	enc->force_keyframe_unsupported = false;
 	enc->gop_phase_shifted = false;
@@ -1727,16 +1730,7 @@ static int enc_apply_session_controls(struct v4l2r_context *ctx)
 					   (int32_t)enc->max_qp);
 	}
 
-	if (enc->rc_mode == VA_RC_CBR) {
-		uint32_t br = clamp_u32(enc->bitrate, V4L2R_ENC_MIN_BITRATE, max_br);
-
-		ret = enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-				   V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
-		if (ret < 0 && ret != -ENOTTY)
-			return ret;
-		(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int32_t)br);
-		enc->last_applied_bitrate = br;
-	} else if (enc->rc_mode == VA_RC_CQP || enc->rc_mode == VA_RC_ICQ) {
+	if (enc->rc_mode == VA_RC_CQP || enc->rc_mode == VA_RC_ICQ) {
 #ifdef V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY
 		int32_t qp = enc_effective_cqp_qp(enc);
 
@@ -1749,17 +1743,25 @@ static int enc_apply_session_controls(struct v4l2r_context *ctx)
 #endif
 	} else {
 		uint32_t br = clamp_u32(enc->bitrate, V4L2R_ENC_MIN_BITRATE, max_br);
+		bool cbr = enc->rc_mode == VA_RC_CBR;
+		int32_t mode = cbr ? V4L2_MPEG_VIDEO_BITRATE_MODE_CBR :
+				     V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
 
-		ret = enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-				   V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+		ret = enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, mode);
 		if (ret < 0 && ret != -ENOTTY)
 			return ret;
-		(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int32_t)br);
-		if (enc->bitrate_peak)
+		ret = enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int32_t)br);
+		if (ret == 0) {
+			enc->last_applied_bitrate = br;
+		} else if (ret == -ENOTTY || ret == -EOPNOTSUPP) {
+			enc->bitrate_unsupported = true;
+		} else if (ret != -EINVAL) {
+			return ret;
+		}
+		if (!cbr && enc->bitrate_peak)
 			(void)enc_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK,
 					   (int32_t)clamp_u32(enc->bitrate_peak,
 							      br, max_peak));
-		enc->last_applied_bitrate = br;
 	}
 
 	if (enc->prioritize_speed &&
@@ -2698,14 +2700,30 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	} else {
 		/* Live per-frame updates supported by Apple AVE. */
 		if ((enc->rc_mode == VA_RC_CBR || enc->rc_mode == VA_RC_VBR) &&
-		    enc->bitrate != enc->last_applied_bitrate) {
+		    !enc->bitrate_unsupported) {
 			uint32_t br = clamp_u32(enc->bitrate,
 						V4L2R_ENC_MIN_BITRATE,
 						enc_max_bitrate(ctx));
 
-			if (enc_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_BITRATE,
-					 (int32_t)br) == 0)
-				enc->last_applied_bitrate = br;
+			if (br != enc->last_applied_bitrate &&
+			    br != enc->last_rejected_bitrate) {
+				int br_ret = enc_set_ctrl(enc->fd,
+							  V4L2_CID_MPEG_VIDEO_BITRATE,
+							  (int32_t)br);
+
+				if (br_ret == 0) {
+					enc->last_applied_bitrate = br;
+					enc->last_rejected_bitrate = 0;
+				} else if (br_ret == -ENOTTY ||
+					   br_ret == -EOPNOTSUPP) {
+					enc->bitrate_unsupported = true;
+				} else if (br_ret == -EINVAL) {
+					if (!enc->last_applied_bitrate)
+						enc->bitrate_unsupported = true;
+					else
+						enc->last_rejected_bitrate = br;
+				}
+			}
 		}
 		bool periodic_idr = !enc->gop_phase_shifted &&
 			enc->applied_gop_size > 0 &&
