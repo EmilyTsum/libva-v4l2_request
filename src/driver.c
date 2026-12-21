@@ -698,13 +698,17 @@ video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 		fmtdesc.index++;
 	}
 
+	/* Collect the destination formats too: a scaler that writes Apple
+	 * Interchange lets film grain land in the decoder's own layout. */
+	conv->nb_capture_pixelformats = 0;
 	memset(&fmtdesc, 0, sizeof(fmtdesc));
 	fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	while (ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
-		if (fmtdesc.pixelformat == V4L2_PIX_FMT_NV12) {
+		if (fmtdesc.pixelformat == V4L2_PIX_FMT_NV12)
 			nv12_capture = true;
-			break;
-		}
+		if (conv->nb_capture_pixelformats < V4L2R_MAX_PIXELFORMATS)
+			conv->capture_pixelformats[conv->nb_capture_pixelformats++] =
+				fmtdesc.pixelformat;
 		fmtdesc.index++;
 	}
 
@@ -847,6 +851,19 @@ bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat)
 
 	for (unsigned int i = 0; i < drv->converter.nb_pixelformats; i++) {
 		if (drv->converter.pixelformats[i] == pixelformat)
+			return true;
+	}
+
+	return false;
+}
+
+bool v4l2r_converter_writes(struct v4l2r_driver *drv, uint32_t pixelformat)
+{
+	if (!v4l2r_converter_available(drv))
+		return false;
+
+	for (unsigned int i = 0; i < drv->converter.nb_capture_pixelformats; i++) {
+		if (drv->converter.capture_pixelformats[i] == pixelformat)
 			return true;
 	}
 

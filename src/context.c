@@ -303,6 +303,18 @@ static bool capture_monochrome(struct v4l2r_context *ctx,
  * sequence-level superres flag, so v4l2r_decode() sets it in the sequence
  * control from the first picture before the first bind.
  */
+/* See v4l2r_av1_keeps_linear(). */
+static bool capture_av1_linear(struct v4l2r_context *ctx)
+{
+#if HAVE_V4L2_CTRL_AV1
+	return ctx->codec && ctx->codec->pixelformat == V4L2_PIX_FMT_AV1_FRAME &&
+	       v4l2r_av1_keeps_linear(ctx->picture_width, ctx->picture_height);
+#else
+	(void)ctx;
+	return false;
+#endif
+}
+
 static bool capture_av1_superres(struct v4l2r_context *ctx)
 {
 #if HAVE_V4L2_CTRL_AV1
@@ -464,6 +476,8 @@ static int select_capture_format(struct v4l2r_context *ctx,
 			reason = "monochrome picture";
 		else if (capture_av1_superres(ctx))
 			reason = "AV1 superres";
+		else if (!surface->backing && capture_av1_linear(ctx))
+			reason = "AV1 frame size may change in the sequence";
 		else if (!v4l2r_capture_offers(ctx->video_fd, type, twin))
 			reason = "not offered";
 		else if (set_format(ctx, type, twin, width, height, 0) < 0 ||
@@ -1061,6 +1075,22 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 			ctx->capture_memory = V4L2_MEMORY_MMAP;
 		}
 	}
+	/* A surface previously used as an AV1 FGS display target holds a
+	 * scaler-allocated backing (fgs_backing). When the client recycles
+	 * that surface as a decode target, release the internal FGS backing
+	 * so MMAP decode (or mismatched unexported DMABUF decode) can bind it.
+	 * Pre-exported Chromium surfaces have fgs_backing == false and stay
+	 * intact. */
+	if (!ctx->conv && !ctx->split_av1 && surface->backing &&
+	    surface->backing->fgs_backing &&
+	    !surface->backing->imported &&
+	    !surface->backing->av1_display &&
+	    surface->capture_index < 0 && !surface->image_refs &&
+	    (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
+	     (!surface->backing->exported &&
+	      !backing_matches_capture(ctx, surface->backing))))
+		v4l2r_surface_free_backing(surface);
+
 	if (ctx->conv) {
 		if (surface->backing &&
 		    !v4l2r_backing_matches_format(ctx, &ctx->conv->capture_format,

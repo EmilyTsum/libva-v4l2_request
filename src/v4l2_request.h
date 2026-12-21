@@ -246,6 +246,9 @@ struct v4l2r_converter {
 	char card[32];
 	uint32_t pixelformats[V4L2R_MAX_PIXELFORMATS];
 	unsigned int nb_pixelformats;
+	/* Formats the converter writes (its CAPTURE queue). */
+	uint32_t capture_pixelformats[V4L2R_MAX_PIXELFORMATS];
+	unsigned int nb_capture_pixelformats;
 	bool has_av1_film_grain;
 };
 
@@ -308,6 +311,11 @@ struct v4l2r_surface_backing {
 	bool imported;
 	/* Early-exported linear storage must survive a change of AV1 role. */
 	bool av1_display;
+	/* True once exported to a client via vaExportSurfaceHandle(); must not
+	 * be freed and replaced underneath the client. */
+	bool exported;
+	/* True when allocated internally by the AV1 film grain scaler path. */
+	bool fgs_backing;
 	/* True when allocated on demand by vaDeriveImage() and not yet mapped
 	 * or written; released if the surface is later bound for decode or
 	 * exported. Protected by drv->mutex. */
@@ -361,6 +369,26 @@ struct v4l2r_frame_view {
 	void *map[VIDEO_MAX_PLANES];		/* valid when maps requested */
 };
 
+/*
+ * AV1 may change the frame size inside a sequence (frame size override,
+ * reference scaling, a first frame below the sequence maximum), and AVD
+ * writes Interchange only on the tile grid of the buffers it decodes into:
+ * those frames fail. Keep AV1 pictures up to 32px-padded 4K (3840x2176)
+ * linear; past that (DCI 4K / 8K) Interchange stays.
+ */
+#define V4L2R_AV1_LINEAR_MAX_PIXELS (3840u * 2176u)
+static inline bool v4l2r_av1_keeps_linear(uint32_t width, uint32_t height)
+{
+	return (uint64_t)width * height <= V4L2R_AV1_LINEAR_MAX_PIXELS;
+}
+/* Whether an AV1 decode surface must get linear backing before export. */
+bool v4l2r_av1_linear_export(struct v4l2r_driver *drv,
+			     const struct v4l2r_surface *surface);
+/* Whether two Apple Interchange views share one compressed layout, so the
+ * frame can be copied byte for byte; *size is the layout's byte count. */
+bool v4l2r_interchange_views_match(const struct v4l2r_frame_view *a,
+				   const struct v4l2r_frame_view *b,
+				   uint64_t *size);
 /* Allocate standalone backing sized like the surface itself. */
 VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 				     struct v4l2r_surface *surface);
@@ -1040,6 +1068,8 @@ bool v4l2r_converter_has_av1_fgs(struct v4l2r_driver *drv);
 
 /* Whether the detected converter can read this pixelformat. */
 bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat);
+/* Whether the detected converter can write this pixelformat. */
+bool v4l2r_converter_writes(struct v4l2r_driver *drv, uint32_t pixelformat);
 
 /* Set up the conversion chain for the context's selected CAPTURE format.
  * Called once from the CAPTURE setup path; on failure the context decodes

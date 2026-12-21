@@ -475,11 +475,21 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
     include_directories: [root_inc, include_directories('../src')],
     dependencies: [libva_dep, libdrm_dep, threads_dep],
     link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'])
+  interchange_env = {'LIBVA_V4L2_APPLE_INTERCHANGE': '1'}
   foreach case : ['no-grain-unspecified-display', 'endpicture-nonblocking',
                   'imported-layout', 'destroy-active-display',
                   'poll-only-cpu-fallback', 'mode-switch-nonblocking',
                   'imported-invalid-modifier', 'rebind-pending-display',
-                  'split-clean-display', 'split-two-targets']
-    test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15)
+                  'split-clean-display', 'split-two-targets',
+                  'interchange-display', 'interchange-cpu-copy',
+                  'interchange-cpu-copy-probe']
+    test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15,
+      env: case.startswith('interchange-') ? interchange_env : {})
   endforeach
+  av1_fgs_reuse = executable('av1-fgs-reuse', 'av1-fgs-reuse.c', driver_sources,
+    c_args: ['-UNDEBUG'],
+    include_directories: [root_inc, include_directories('../src')],
+    dependencies: [libva_dep, libdrm_dep, threads_dep],
+    link_args: ['-Wl,--wrap=ioctl'])
+  test('av1-fgs-reuse', av1_fgs_reuse, timeout: 15, env: interchange_env)
 endif

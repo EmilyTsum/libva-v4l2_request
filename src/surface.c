@@ -1673,7 +1673,7 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
  * display targets before the first picture signals grain. The scaler
  * writes linear NV12/P010 only. Decide before exporting any descriptor;
  * never replace an imported or previously exported allocation. */
-static bool av1_linear_export(struct v4l2r_driver *drv,
+bool v4l2r_av1_linear_export(struct v4l2r_driver *drv,
 			     const struct v4l2r_surface *surface)
 {
 	struct v4l2r_context *ctx;
@@ -1694,7 +1694,8 @@ static bool av1_linear_export(struct v4l2r_driver *drv,
 		}
 	}
 	pthread_mutex_unlock(&drv->mutex);
-	return match && v4l2r_converter_has_av1_fgs(drv);
+	return match && v4l2r_converter_has_av1_fgs(drv) &&
+	       v4l2r_av1_keeps_linear(surface->width, surface->height);
 }
 
 static VAStatus surface_linear_pixelformat(struct v4l2r_driver *drv,
@@ -1757,7 +1758,7 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
 		(surface->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER) &&
 		!(surface->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_DECODER);
 	uint32_t twin = prefer_encoder ? 0 : v4l2r_interchange_twin(pixelformat);
-	bool display = twin && av1_linear_export(drv, surface);
+	bool display = twin && v4l2r_av1_linear_export(drv, surface);
 	if (twin && !display &&
 	    surface->rt_format != VA_RT_FORMAT_YUV400 &&
 	    backing_alloc(drv, surface, surface->width, surface->height,
@@ -2001,6 +2002,9 @@ VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
 	return VA_STATUS_SUCCESS;
 }
 
+static bool interchange_backing_fits(const struct v4l2r_surface_backing *b,
+				     uint32_t width, uint32_t height);
+
 VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 					    struct v4l2r_surface *surface,
 					    uint32_t pixelformat,
@@ -2026,6 +2030,33 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 	if (surface->backing) {
 		struct v4l2r_surface_backing *b = surface->backing;
 		bool layout_ok = true;
+		const struct v4l2r_format_info *info =
+			v4l2r_format_by_pixelformat(pixelformat);
+
+		if (info && info->interchange) {
+			/* An Interchange backing (decoder pool, client import
+			 * or earlier export) takes the scaler output in place
+			 * when its tile grid matches: AVD rounds heights to 16,
+			 * which never changes the 32x32 tile grid. Its pitch is
+			 * the DRM width, not the scaler's tile-row stride. */
+			if (b->pixelformat == pixelformat && b->nb_planes == 1 &&
+			    interchange_backing_fits(b, width, height) &&
+			    b->plane_size[0] >= min_size) {
+				pthread_mutex_lock(&drv->mutex);
+				if (!b->imported && !b->exported &&
+				    !b->av1_display && !surface->image_refs &&
+				    surface->capture_index < 0) {
+					b->derive_probe = false;
+					b->fgs_backing = true;
+				}
+				pthread_mutex_unlock(&drv->mutex);
+				return VA_STATUS_SUCCESS;
+			}
+			if (b->imported || b->exported || b->av1_display)
+				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+			v4l2r_surface_free_backing(surface);
+			goto allocate;
+		}
 
 		if (b->imported) {
 			uint64_t expected_uv_off = (uint64_t)b->pitch * height;
@@ -2043,15 +2074,25 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 		    b->width == width && b->height == height &&
 		    b->nb_planes == 1 &&
 		    (!min_pitch || b->pitch == min_pitch) &&
-		    b->plane_size[0] >= min_size)
+		    b->plane_size[0] >= min_size) {
+			pthread_mutex_lock(&drv->mutex);
+			if (!b->imported && !b->exported &&
+			    !b->av1_display && !surface->image_refs &&
+			    surface->capture_index < 0) {
+				b->derive_probe = false;
+				b->fgs_backing = true;
+			}
+			pthread_mutex_unlock(&drv->mutex);
 			return VA_STATUS_SUCCESS;
+		}
 
-		if (b->imported || b->av1_display)
+		if (b->imported || b->exported || b->av1_display)
 			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
 		v4l2r_surface_free_backing(surface);
 	}
 
+allocate:
 	if (!v4l2r_converter_available(drv))
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
@@ -2097,6 +2138,7 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 	backing->plane_size[0] = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
 	backing->dmabuf_fd[0] = expbuf.fd;
 	backing->imported = false;
+	backing->fgs_backing = true;
 
 	surface->backing = backing;
 	return VA_STATUS_SUCCESS;
@@ -2368,6 +2410,72 @@ static int interchange_layout(uint32_t width, uint32_t height,
 	return 0;
 }
 
+/* Whether an Interchange backing holds the layout of a width x height
+ * picture: same tile grid, metadata and chroma offsets, and enough bytes.
+ * Imported buffers must also carry the Interchange modifier and keep both
+ * planes in the first object at the computed chroma offset. */
+static bool interchange_backing_fits(const struct v4l2r_surface_backing *b,
+				     uint32_t width, uint32_t height)
+{
+	const struct v4l2r_format_info *info =
+		v4l2r_format_by_pixelformat(b->pixelformat);
+	struct interchange_layout want, have;
+
+	if (!info || !info->interchange ||
+	    interchange_layout(width, height, info->bit_depth, &want) < 0 ||
+	    interchange_layout(b->width, b->height, info->bit_depth, &have) < 0)
+		return false;
+
+	if (want.offset[1] != have.offset[1] || want.size != have.size ||
+	    b->plane_size[0] < want.size)
+		return false;
+
+	if (b->imported &&
+	    (b->drm_modifier != info->drm_modifier ||
+	     b->plane_obj[0] != 0 || b->plane_obj[1] != 0 ||
+	     b->plane_offset[0] != 0 ||
+	     b->plane_offset[1] != want.offset[1]))
+		return false;
+
+	return true;
+}
+
+/* An Interchange view whose single object holds the layout at offset 0. */
+static bool interchange_view_plain(const struct v4l2r_frame_view *v,
+				   const struct interchange_layout *l)
+{
+	if (v->nb_planes != 1 || v->plane_size[0] < l->size)
+		return false;
+	if (v->has_layout &&
+	    (v->drm_modifier != v->info->drm_modifier ||
+	     v->plane_obj[0] != 0 || v->plane_obj[1] != 0 ||
+	     v->plane_offset[0] != 0 || v->plane_offset[1] != l->offset[1]))
+		return false;
+	return true;
+}
+
+/* Whether two Interchange views hold the same compressed layout: format,
+ * tile grid and chroma offset, each in one object at offset 0. The tile
+ * grid, not the nominal height, decides (AVD rounds heights to 16). On
+ * success *size is the number of bytes the layout spans. */
+bool v4l2r_interchange_views_match(const struct v4l2r_frame_view *a,
+				   const struct v4l2r_frame_view *b,
+				   uint64_t *size)
+{
+	struct interchange_layout la, lb;
+
+	if (!a->info || !a->info->interchange || !b->info ||
+	    a->pixelformat != b->pixelformat ||
+	    interchange_layout(a->width, a->height, a->info->bit_depth, &la) < 0 ||
+	    interchange_layout(b->width, b->height, b->info->bit_depth, &lb) < 0 ||
+	    la.offset[1] != lb.offset[1] || la.size != lb.size ||
+	    !interchange_view_plain(a, &la) || !interchange_view_plain(b, &lb))
+		return false;
+
+	*size = la.size;
+	return true;
+}
+
 /*
  * Describe the surface memory layout for DRM consumers, following the
  * layout rules of the FFmpeg v4l2-request hwcontext.
@@ -2587,7 +2695,14 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	return fill_prime_descriptor(&view, flags, descriptor);
+	status = fill_prime_descriptor(&view, flags, descriptor);
+	if (status == VA_STATUS_SUCCESS) {
+		pthread_mutex_lock(&drv->mutex);
+		if (surface->backing)
+			surface->backing->exported = true;
+		pthread_mutex_unlock(&drv->mutex);
+	}
+	return status;
 }
 
 /* --- unsupported display path --- */
