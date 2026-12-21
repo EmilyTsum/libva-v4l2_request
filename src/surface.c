@@ -2074,8 +2074,17 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 		    b->width == width && b->height == height &&
 		    b->nb_planes == 1 &&
 		    (!min_pitch || b->pitch == min_pitch) &&
-		    b->plane_size[0] >= min_size)
+		    b->plane_size[0] >= min_size) {
+			pthread_mutex_lock(&drv->mutex);
+			if (!b->imported && !b->exported &&
+			    !b->av1_display && !surface->image_refs &&
+			    surface->capture_index < 0) {
+				b->derive_probe = false;
+				b->fgs_backing = true;
+			}
+			pthread_mutex_unlock(&drv->mutex);
 			return VA_STATUS_SUCCESS;
+		}
 
 		if (b->imported || b->exported || b->av1_display)
 			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;

@@ -169,7 +169,7 @@ static void cleanup_mock_context(struct v4l2r_context *ctx)
 /* Case 1: MMAP decode context reuses a surface that previously held an
  * internal FGS scaler backing (both unexported FFmpeg-style and post-FGS
  * exported mpv-style), including waiting for an in-flight async FGS job. */
-static void test_mmap_reuse_fgs_surface(bool mark_exported)
+static void test_mmap_reuse_fgs_surface(bool mark_exported, bool preallocated)
 {
     struct v4l2r_driver drv;
     struct v4l2r_context ctx;
@@ -206,6 +206,15 @@ static void test_mmap_reuse_fgs_surface(bool mark_exported)
     ctx.captures[0].dmabuf_fd[0] = open("/dev/null", O_RDWR | O_CLOEXEC);
     assert(ctx.captures[0].dmabuf_fd[0] >= 0);
 
+    if (preallocated) {
+        assert(v4l2r_surface_alloc_scaler_backing(&drv, &dst, V4L2_PIX_FMT_NV12,
+                                                  64, 64, 64,
+                                                  64 * 64 * 3 / 2) ==
+               VA_STATUS_SUCCESS);
+        dst.backing->fgs_backing = false;
+        dst.backing->derive_probe = true;
+    }
+
     /* Run async FGS into dst (uses non-request M2M fallback since converter
      * has no AV1 film grain control in this mock, still 4-slot async). */
     VAStatus st = v4l2r_fgs_schedule(&ctx, &src, &dst, NULL, false);
@@ -218,6 +227,7 @@ static void test_mmap_reuse_fgs_surface(bool mark_exported)
         assert(!dst.fgs_pending);
         assert(dst.backing != NULL);
         assert(dst.backing->fgs_backing);
+        assert(!dst.backing->derive_probe);
         dst.backing->exported = true;
     }
 
@@ -414,16 +424,69 @@ static void test_interchange_fgs_in_place(void)
     pthread_mutex_destroy(&drv.mutex);
 }
 
+#if HAVE_V4L2_PIX_FMT_P010
+static void test_linear_probe_reuse_p010(void)
+{
+    struct v4l2r_driver drv;
+    struct v4l2r_surface surf = {
+        .id = 6, .width = 1920, .height = 1088, .capture_index = -1,
+        .decode_status = VA_STATUS_SUCCESS,
+    };
+    struct v4l2r_surface_backing *b = calloc(1, sizeof(*b));
+    const uint32_t pitch = 1920 * 2;
+    const uint32_t size = pitch * 1088 * 3 / 2;
+
+    assert(b);
+    init_mock_driver(&drv);
+    for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+        b->dmabuf_fd[i] = -1;
+    b->dmabuf_fd[0] = open("/dev/null", O_RDWR | O_CLOEXEC);
+    assert(b->dmabuf_fd[0] >= 0);
+    b->pixelformat = V4L2_PIX_FMT_P010;
+    b->width = 1920;
+    b->height = 1088;
+    b->pitch = pitch;
+    b->nb_planes = 1;
+    b->plane_size[0] = size;
+    b->exported = true;
+    b->derive_probe = false;
+    b->fgs_backing = false;
+    surf.backing = b;
+
+    /* Pre-exported non-FGS linear backing must stay protected. */
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, V4L2_PIX_FMT_P010,
+                                              1920, 1088, pitch, size) ==
+           VA_STATUS_SUCCESS);
+    assert(surf.backing == b && b->exported && !b->fgs_backing);
+
+    /* Unexported derive_probe linear backing matching the scaler output must
+     * be promoted to fgs_backing so later decode reuse can release it. */
+    b->exported = false;
+    b->derive_probe = true;
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &surf, V4L2_PIX_FMT_P010,
+                                              1920, 1088, pitch, size) ==
+           VA_STATUS_SUCCESS);
+    assert(surf.backing == b && b->fgs_backing && !b->derive_probe);
+
+    v4l2r_surface_free_backing(&surf);
+    pthread_mutex_destroy(&drv.mutex);
+}
+#endif
+
 int main(void)
 {
     struct rlimit core = { 0, 0 };
     assert(!setrlimit(RLIMIT_CORE, &core));
 
-    test_mmap_reuse_fgs_surface(false);
-    test_mmap_reuse_fgs_surface(true);
+    test_mmap_reuse_fgs_surface(false, false);
+    test_mmap_reuse_fgs_surface(true, false);
+    test_mmap_reuse_fgs_surface(true, true);
     test_mmap_preserves_early_export_rejection();
     test_dmabuf_replaces_mismatched_fgs_backing();
     test_av1_linear_threshold();
     test_interchange_fgs_in_place();
+#if HAVE_V4L2_PIX_FMT_P010
+    test_linear_probe_reuse_p010();
+#endif
     return 0;
 }

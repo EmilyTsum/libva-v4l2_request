@@ -1801,9 +1801,26 @@ static VAStatus fgs_cpu_fallback_copy(struct v4l2r_context *ctx,
 	if (src_view.info && src_view.info->interchange)
 		v4l2r_surface_drop_derive_probe(ctx->drv, dst);
 
+	bool had_backing = dst->backing != NULL;
+
 	status = v4l2r_surface_view(ctx->drv, dst, true, &dst_view);
 	if (status != VA_STATUS_SUCCESS)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	if (dst->backing) {
+		pthread_mutex_lock(&ctx->drv->mutex);
+		if (!had_backing) {
+			dst->backing->av1_display = false;
+			dst->backing->derive_probe = false;
+			dst->backing->fgs_backing = true;
+		} else if (!dst->backing->imported && !dst->backing->exported &&
+			   !dst->backing->av1_display && !dst->image_refs &&
+			   dst->capture_index < 0) {
+			dst->backing->derive_probe = false;
+			dst->backing->fgs_backing = true;
+		}
+		pthread_mutex_unlock(&ctx->drv->mutex);
+	}
 
 	/* Interchange is compressed: only a byte copy between identical
 	 * layouts keeps it valid. This is the clean frame the scaler copy
