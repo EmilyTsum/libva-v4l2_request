@@ -1073,6 +1073,7 @@ VAStatus v4l2r_enc_begin_picture(struct v4l2r_context *ctx,
 	enc->coded_buf_id = VA_INVALID_ID;
 	enc->have_pic_param = false;
 	enc->force_keyframe = false;
+	enc->idr_requested = false;
 	enc->last_picture = 0;
 	enc->pic_init_qp = -1;
 	enc->slice_qp_delta = 0;
@@ -1351,6 +1352,8 @@ VAStatus v4l2r_enc_render_buffer(struct v4l2r_context *ctx,
 			st = enc_resolve_coded_buf(ctx, pic->coded_buf);
 			if (st != VA_STATUS_SUCCESS)
 				return st;
+			if (pic->pic_fields.bits.idr_pic_flag)
+				enc->idr_requested = true;
 			if (pic->pic_fields.bits.idr_pic_flag ||
 			    pic->pic_fields.bits.coding_type == 1 ||
 			    (pic->nal_unit_type >= 16 && pic->nal_unit_type <= 21))
@@ -1369,8 +1372,10 @@ VAStatus v4l2r_enc_render_buffer(struct v4l2r_context *ctx,
 			st = enc_resolve_coded_buf(ctx, pic->coded_buf);
 			if (st != VA_STATUS_SUCCESS)
 				return st;
-			if (pic->pic_fields.bits.idr_pic_flag)
+			if (pic->pic_fields.bits.idr_pic_flag) {
 				enc->force_keyframe = true;
+				enc->idr_requested = true;
+			}
 			enc->pic_init_qp = pic->pic_init_qp;
 			enc->last_picture = pic->last_picture;
 			enc->have_pic_param = true;
@@ -2728,12 +2733,23 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 		bool periodic_idr = !enc->gop_phase_shifted &&
 			enc->applied_gop_size > 0 &&
 			(enc->frame_count % enc->applied_gop_size) == 0;
+		bool force_hevc_cqp_idr = false;
+#ifdef V4L2_PIX_FMT_HEVC
+		/* In HEVC CQP mode, AVE emits a CRA (NAL 21) at automatic GOP
+		 * boundaries unless FORCE_KEY_FRAME is sent explicitly. Honor
+		 * explicit IDR requests without marking the GOP phase shifted. */
+		force_hevc_cqp_idr = enc->idr_requested &&
+			enc->rc_mode == VA_RC_CQP &&
+			enc->coded_fourcc == V4L2_PIX_FMT_HEVC;
+#endif
 		if (enc->force_keyframe && enc->frame_count > 0 &&
-		    !enc->force_keyframe_unsupported && !periodic_idr) {
+		    !enc->force_keyframe_unsupported &&
+		    (!periodic_idr || force_hevc_cqp_idr)) {
 			int fk_ret = enc_set_ctrl(
 				enc->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0);
 			if (fk_ret == 0) {
-				enc->gop_phase_shifted = true;
+				if (!periodic_idr)
+					enc->gop_phase_shifted = true;
 			} else if (fk_ret == -EOPNOTSUPP || fk_ret == -ENOTTY) {
 				enc->force_keyframe_unsupported = true;
 				v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO,

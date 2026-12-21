@@ -3781,6 +3781,123 @@ static void test_force_keyframe_gop(void)
 	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
 	assert(g_vt.vaDestroySurfaces(&g_va, &surf, 1) == VA_STATUS_SUCCESS);
 	assert(g_vt.vaDestroyConfig(&g_va, cfg) == VA_STATUS_SUCCESS);
+
+#ifdef V4L2_PIX_FMT_HEVC
+	/* Part 4: in HEVC CQP mode, periodic IDR requests must still send
+	 * FORCE_KEY_FRAME without shifting GOP phase; periodic non-IDR intra
+	 * requests and HEVC VBR periodic IDRs remain skipped. */
+	VAConfigAttrib hevc_cqp_attribs[2] = {
+		{ .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
+		{ .type = VAConfigAttribRateControl, .value = VA_RC_CQP },
+	};
+	VAConfigAttrib hevc_vbr_attribs[2] = {
+		{ .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
+		{ .type = VAConfigAttribRateControl, .value = VA_RC_VBR },
+	};
+	VAConfigID hevc_cfg = VA_INVALID_ID;
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileHEVCMain, VAEntrypointEncSlice,
+				   hevc_cqp_attribs, 2, &hevc_cfg) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateSurfaces(&g_va, 640, 360, VA_RT_FORMAT_YUV420, 1,
+				     &surf) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateContext(&g_va, hevc_cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+	last_ctrl_snapshot.force_keyframe_count = 0;
+
+	VAEncSequenceParameterBufferHEVC hseq = {
+		.pic_width_in_luma_samples = 640,
+		.pic_height_in_luma_samples = 360,
+		.intra_period = 3,
+		.intra_idr_period = 3,
+		.general_level_idc = 93,
+	};
+	VAEncPictureParameterBufferHEVC hpic = {
+		.coded_buf = coded_id,
+		.pic_init_qp = 26,
+	};
+	VAEncSliceParameterBufferHEVC hsl = { 0 };
+
+	for (unsigned int frame = 0; frame <= 9; frame++) {
+		bool want_idr = (frame == 0 || frame == 3 || frame == 9);
+		bool want_intra = (frame == 6);
+		VABufferID bufs[3];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x70 + frame), 0x80);
+		if (frame == 0)
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(hseq), 1, &hseq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		hpic.pic_fields.bits.idr_pic_flag = want_idr ? 1 : 0;
+		hpic.pic_fields.bits.coding_type = (want_idr || want_intra) ? 1 : 2;
+		hsl.slice_type = (want_idr || want_intra) ? 2 : 1;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(hpic), 1, &hpic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSliceParameterBufferType,
+					   sizeof(hsl), 1, &hsl, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		if (frame < 3)
+			assert(last_ctrl_snapshot.force_keyframe_count == 0);
+		else if (frame < 9)
+			assert(last_ctrl_snapshot.force_keyframe_count == 1);
+		else
+			assert(last_ctrl_snapshot.force_keyframe_count == 2);
+	}
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, hevc_cfg) == VA_STATUS_SUCCESS);
+
+	assert(g_vt.vaCreateConfig(&g_va, VAProfileHEVCMain, VAEntrypointEncSlice,
+				   hevc_vbr_attribs, 2, &hevc_cfg) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateContext(&g_va, hevc_cfg, 640, 360, VA_PROGRESSIVE,
+				    &surf, 1, &ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncCodedBufferType,
+				   64 * 1024, 1, NULL, &coded_id) == VA_STATUS_SUCCESS);
+	hpic.coded_buf = coded_id;
+	last_ctrl_snapshot.force_keyframe_count = 0;
+
+	for (unsigned int frame = 0; frame <= 3; frame++) {
+		bool want_idr = (frame == 0 || frame == 3);
+		VABufferID bufs[3];
+		int nb = 0;
+
+		fill_surface_putimage(surf, VA_FOURCC_NV12, 640, 360,
+				      (uint8_t)(0x80 + frame), 0x80);
+		if (frame == 0)
+			assert(g_vt.vaCreateBuffer(&g_va, ctx,
+						   VAEncSequenceParameterBufferType,
+						   sizeof(hseq), 1, &hseq,
+						   &bufs[nb++]) == VA_STATUS_SUCCESS);
+		hpic.pic_fields.bits.idr_pic_flag = want_idr ? 1 : 0;
+		hpic.pic_fields.bits.coding_type = want_idr ? 1 : 2;
+		hsl.slice_type = want_idr ? 2 : 1;
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncPictureParameterBufferType,
+					   sizeof(hpic), 1, &hpic, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaCreateBuffer(&g_va, ctx, VAEncSliceParameterBufferType,
+					   sizeof(hsl), 1, &hsl, &bufs[nb++]) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaBeginPicture(&g_va, ctx, surf) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaRenderPicture(&g_va, ctx, bufs, nb) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaEndPicture(&g_va, ctx) == VA_STATUS_SUCCESS);
+		assert(g_vt.vaSyncSurface(&g_va, surf) == VA_STATUS_SUCCESS);
+		for (int i = 0; i < nb; i++)
+			assert(g_vt.vaDestroyBuffer(&g_va, bufs[i]) == VA_STATUS_SUCCESS);
+
+		assert(last_ctrl_snapshot.force_keyframe_count == 0);
+	}
+	assert(g_vt.vaDestroyBuffer(&g_va, coded_id) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyContext(&g_va, ctx) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroySurfaces(&g_va, &surf, 1) == VA_STATUS_SUCCESS);
+	assert(g_vt.vaDestroyConfig(&g_va, hevc_cfg) == VA_STATUS_SUCCESS);
+#endif
 	term_ave_driver();
 	assert_no_leaks();
 }
