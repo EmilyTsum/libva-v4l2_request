@@ -800,6 +800,7 @@ struct v4l2r_enc {
 	VABufferID coded_buf_id;
 	bool have_pic_param;
 	bool force_keyframe;
+	bool idr_requested;
 	bool force_keyframe_unsupported;
 	bool gop_phase_shifted;
 	uint8_t last_picture;
