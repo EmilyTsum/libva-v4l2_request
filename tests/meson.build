@@ -493,3 +493,14 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
     link_args: ['-Wl,--wrap=ioctl'])
   test('av1-fgs-reuse', av1_fgs_reuse, timeout: 15, env: interchange_env)
 endif
+
+interchange_readback = executable('interchange-readback',
+  'interchange-readback.c', driver_sources,
+  c_args: ['-UNDEBUG'],
+  include_directories: [root_inc, include_directories('../src')],
+  dependencies: [libva_dep, libdrm_dep, threads_dep],
+  link_args: ['-Wl,--wrap=open', '-Wl,--wrap=open64', '-Wl,--wrap=close',
+              '-Wl,--wrap=mmap', '-Wl,--wrap=mmap64', '-Wl,--wrap=munmap',
+              '-Wl,--wrap=ioctl'])
+test('interchange-readback', interchange_readback, timeout: 15,
+  env: {'LIBVA_V4L2_APPLE_INTERCHANGE': '1'})

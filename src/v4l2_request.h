@@ -1071,6 +1071,20 @@ bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat);
 /* Whether the detected converter can write this pixelformat. */
 bool v4l2r_converter_writes(struct v4l2r_driver *drv, uint32_t pixelformat);
 
+/* A one-shot linear copy of an Interchange frame made by the converter. */
+struct v4l2r_readback {
+	int fd;
+	int dmabuf;	/* the copy exported, for consumers that import it */
+	void *map;
+	size_t length;
+};
+#define V4L2R_READBACK_INIT { .fd = -1, .dmabuf = -1 }
+VAStatus v4l2r_converter_readback(struct v4l2r_driver *drv,
+				  const struct v4l2r_frame_view *src,
+				  struct v4l2r_frame_view *dst,
+				  struct v4l2r_readback *rb);
+void v4l2r_converter_readback_release(struct v4l2r_readback *rb);
+
 /* Set up the conversion chain for the context's selected CAPTURE format.
  * Called once from the CAPTURE setup path; on failure the context decodes
  * without conversion (and 10-bit output stays NV15). */
