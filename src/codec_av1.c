@@ -1021,6 +1021,29 @@ static void av1_trace_pending(struct v4l2r_context *ctx, VAStatus status)
 		    frame->order_hints[6], frame->order_hints[7]);
 }
 
+/*
+ * Clients that display zero-copy imported or previously exported DMA-BUF
+ * surfaces (such as Chrome with AcceleratedVideoDecodeLinuxZeroCopyGL) do not
+ * call vaSyncSurface() or vaExportSurfaceHandle() again after vaEndPicture().
+ * Because deferred FGS jobs sit in userspace until kicked and the scaler does
+ * not attach a DMA-BUF write fence, complete the FGS write before returning so
+ * the compositor cannot scan out stale pixels from an earlier frame in the pool.
+ */
+static bool av1_surface_needs_fgs_sync(struct v4l2r_context *ctx,
+				       struct v4l2r_surface *surface)
+{
+	bool sync;
+
+	if (!ctx->av1_submit_at_end || !surface)
+		return false;
+
+	pthread_mutex_lock(&ctx->drv->mutex);
+	sync = surface->backing &&
+	       (surface->backing->imported || surface->backing->exported);
+	pthread_mutex_unlock(&ctx->drv->mutex);
+	return sync;
+}
+
 /* Submit the held frame with the given refresh_frame_flags, temporarily
  * pointing the decode engine at its reserved OUTPUT buffer and target. */
 static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
@@ -1081,6 +1104,9 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 			status = v4l2r_fgs_schedule(ctx, codec->pend_pic.target,
 						    display_target, &fg,
 						    apply_grain);
+			if (status == VA_STATUS_SUCCESS &&
+			    av1_surface_needs_fgs_sync(ctx, display_target))
+				(void)v4l2r_fgs_wait(display_target);
 		}
 		if (status != VA_STATUS_SUCCESS) {
 			display_target->status = VASurfaceReady;
