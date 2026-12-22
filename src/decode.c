@@ -774,8 +774,15 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 	 * a full frame. */
 #if HAVE_V4L2_M2M_HOLD_CAPTURE_BUF
 	if (!(ctx->output_capabilities & V4L2_BUF_CAP_SUPPORTS_M2M_HOLD_CAPTURE_BUF))
-		return queue_decode(ctx, controls, count, true, true);
+		first_slice = last_slice = true;
 #endif
 
-	return queue_decode(ctx, controls, count, first_slice, last_slice);
+	status = queue_decode(ctx, controls, count, first_slice, last_slice);
+
+	/* A client-imported layout the decoder cannot write gets the frame
+	 * copied from its shadow before this submission returns. */
+	if (status == VA_STATUS_SUCCESS && last_slice && ctx->pic.target &&
+	    ctx->pic.target->shadow && ctx->pic.target->capture_index >= 0)
+		status = v4l2r_surface_copy_shadow(ctx->pic.target);
+	return status;
 }

@@ -338,6 +338,11 @@ struct v4l2r_surface {
 	/* Derived images pin their source surface; protected by drv->mutex. */
 	unsigned int image_refs;
 	struct v4l2r_surface_backing *backing;
+	/* DMABUF decode of a client-imported backing the decoder cannot
+	 * write (another pitch, height or layout): the decoder writes this
+	 * buffer in the CAPTURE layout instead, which then also holds the
+	 * reference, and each decoded frame is copied into the backing. */
+	struct v4l2r_surface_backing *shadow;
 	/* A finished decode still needs (or is undergoing) format conversion
 	 * into the backing. Protected by ctx->mutex. */
 	bool convert_pending;
@@ -400,6 +405,12 @@ struct v4l2r_context;
 /* Allocate standalone backing with the negotiated CAPTURE format of ctx. */
 VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 					     struct v4l2r_surface *surface);
+/* Allocate surface->shadow with the negotiated CAPTURE format of ctx. */
+VAStatus v4l2r_surface_alloc_capture_shadow(struct v4l2r_context *ctx,
+					    struct v4l2r_surface *surface);
+/* Wait for the decode into a shadowed surface and copy it into the
+ * surface's own (imported) backing. */
+VAStatus v4l2r_surface_copy_shadow(struct v4l2r_surface *surface);
 
 /* Resolve the memory view of a surface, allocating standalone backing
  * for unbound surfaces on demand. */
@@ -407,6 +418,7 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 			    struct v4l2r_surface *surface, bool need_maps,
 			    struct v4l2r_frame_view *view);
 void v4l2r_surface_free_backing(struct v4l2r_surface *surface);
+void v4l2r_surface_free_shadow(struct v4l2r_surface *surface);
 void v4l2r_surface_clear_derive_probe(struct v4l2r_driver *drv,
 				      struct v4l2r_surface *surface);
 void v4l2r_surface_drop_derive_probe(struct v4l2r_driver *drv,

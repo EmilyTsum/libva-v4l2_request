@@ -3,6 +3,9 @@
  * scaler backing (fgs_backing) can be recycled as decode targets in MMAP
  * and mismatched-DMABUF contexts, while genuine early-exported surfaces
  * (fgs_backing == false) keep their layout protection. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include "v4l2_request.h"
@@ -19,6 +23,10 @@
 #define AX12 v4l2_fourcc('A', 'X', '1', '2')
 #define AX03 v4l2_fourcc('A', 'X', '0', '3')
 
+/* Plane length QUERYBUF reports; EXPBUF hands out memfds of it when
+ * memfd_exports is set, /dev/null otherwise. */
+static uint32_t mock_plane_len = 64 * 64 * 3 / 2;
+static bool memfd_exports;
 static unsigned int create_bufs_calls;
 static unsigned int dqbuf_cap_calls;
 static unsigned int dqbuf_out_calls;
@@ -69,18 +77,23 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         struct v4l2_buffer *buf = arg;
         if (V4L2_TYPE_IS_MULTIPLANAR(buf->type)) {
             buf->length = 1;
-            buf->m.planes[0].length = 64 * 64 * 3 / 2;
+            buf->m.planes[0].length = mock_plane_len;
             buf->m.planes[0].m.mem_offset = 0;
         } else {
-            buf->length = 64 * 64 * 3 / 2;
+            buf->length = mock_plane_len;
         }
         return 0;
     }
     case VIDIOC_EXPBUF: {
         struct v4l2_exportbuffer *eb = arg;
-        int expfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        int expfd = memfd_exports ? memfd_create("mock-capture", MFD_CLOEXEC) :
+                    open("/dev/null", O_RDWR | O_CLOEXEC);
         if (expfd < 0)
             return -1;
+        if (memfd_exports && ftruncate(expfd, mock_plane_len) < 0) {
+            close(expfd);
+            return -1;
+        }
         eb->fd = expfd;
         return 0;
     }
@@ -473,6 +486,136 @@ static void test_linear_probe_reuse_p010(void)
 }
 #endif
 
+
+static struct v4l2r_surface_backing *import_nv12(unsigned int height,
+                                                 uint32_t pixelformat,
+                                                 uint8_t **map_out,
+                                                 size_t *size_out)
+{
+    int fd = memfd_create("av1-import", MFD_CLOEXEC);
+    assert(fd >= 0);
+    size_t len = 64 * height * 3 / 2;
+    assert(ftruncate(fd, (off_t)len) == 0);
+    uint8_t *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    assert(m != MAP_FAILED);
+    memset(m, 0xaa, len);
+    *map_out = m;
+    *size_out = len;
+
+    struct v4l2r_surface_backing *b = calloc(1, sizeof(*b));
+    assert(b != NULL);
+    for (int i = 0; i < VIDEO_MAX_PLANES; i++)
+        b->dmabuf_fd[i] = -1;
+    b->dmabuf_fd[0] = fd;
+    b->pixelformat = pixelformat;
+    b->width = 64;
+    b->height = height;
+    b->pitch = 64;
+    b->nb_planes = 1;
+    b->plane_size[0] = len;
+    b->imported = true;
+    b->exported = true;
+    b->plane_pitch[0] = 64;
+    b->plane_pitch[1] = 64;
+    b->plane_offset[1] = 64 * height;
+    return b;
+}
+
+static void test_dmabuf_shadow_for_imported_layout(void)
+{
+    struct v4l2r_driver drv;
+    struct v4l2r_context ctx;
+    struct v4l2r_surface surf = {
+        .id = 6, .width = 64, .height = 72, .capture_index = -1,
+        .decode_status = VA_STATUS_SUCCESS,
+    };
+    struct v4l2r_frame_view view;
+    uint8_t *client;
+    size_t client_size;
+
+    next_created_index = 0;
+    mock_plane_len = 64 * 80 * 3 / 2;
+    memfd_exports = true;
+    init_mock_driver(&drv);
+    init_mock_context(&ctx, &drv, V4L2_MEMORY_DMABUF, V4L2_PIX_FMT_NV12);
+    ctx.picture_height = 72;
+    ctx.capture_format.fmt.pix_mp.height = 80;
+    ctx.capture_format.fmt.pix_mp.plane_fmt[0].sizeimage = mock_plane_len;
+    ctx.output_format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    ctx.output_format.fmt.pix_mp.width = 64;
+    ctx.output_format.fmt.pix_mp.height = 72;
+
+    struct v4l2r_surface_backing *imported =
+        import_nv12(72, V4L2_PIX_FMT_NV12, &client, &client_size);
+    surf.backing = imported;
+
+    assert(v4l2r_context_bind_surface(&ctx, &surf) == VA_STATUS_SUCCESS);
+    assert(surf.capture_index >= 0);
+    assert(surf.backing == imported);
+    assert(surf.shadow && surf.shadow->height == 80);
+
+    assert(v4l2r_surface_capture_view(&surf, true, &view) == VA_STATUS_SUCCESS);
+    assert(view.map[0] == surf.shadow->map[0]);
+    for (size_t i = 0; i < mock_plane_len; i++)
+        ((uint8_t *)view.map[0])[i] = (uint8_t)(i * 13 + 7);
+
+    assert(v4l2r_surface_copy_shadow(&surf) == VA_STATUS_SUCCESS);
+    for (unsigned int y = 0; y < 72; y++)
+        assert(memcmp(client + y * 64, (uint8_t *)view.map[0] + y * 64, 64) == 0);
+    for (unsigned int y = 0; y < 36; y++)
+        assert(memcmp(client + 64 * 72 + y * 64,
+                      (uint8_t *)view.map[0] + 64 * 80 + y * 64, 64) == 0);
+
+    munmap(client, client_size);
+    v4l2r_surface_free_backing(&surf);
+    assert(!surf.shadow && !surf.backing);
+    cleanup_mock_context(&ctx);
+
+    struct v4l2r_surface direct = {
+        .id = 8, .width = 64, .height = 72, .capture_index = -1,
+        .decode_status = VA_STATUS_SUCCESS,
+    };
+    next_created_index = 0;
+    init_mock_driver(&drv);
+    init_mock_context(&ctx, &drv, V4L2_MEMORY_DMABUF, V4L2_PIX_FMT_NV12);
+    ctx.capture_format.fmt.pix_mp.height = 80;
+    ctx.capture_format.fmt.pix_mp.plane_fmt[0].sizeimage = mock_plane_len;
+    direct.backing = import_nv12(80, V4L2_PIX_FMT_NV12, &client, &client_size);
+    direct.backing->height = 72;
+    assert(v4l2r_context_bind_surface(&ctx, &direct) == VA_STATUS_SUCCESS);
+    assert(direct.capture_index >= 0 && !direct.shadow);
+    v4l2r_context_release_capture(&ctx, direct.capture_index);
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &direct, V4L2_PIX_FMT_NV12,
+                                              64, 80, 0, mock_plane_len) ==
+           VA_STATUS_SUCCESS);
+    direct.backing->plane_offset[1] = 64 * 72;
+    assert(v4l2r_surface_alloc_scaler_backing(&drv, &direct, V4L2_PIX_FMT_NV12,
+                                              64, 80, 0, mock_plane_len) ==
+           VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    munmap(client, client_size);
+    v4l2r_surface_free_backing(&direct);
+    cleanup_mock_context(&ctx);
+
+    struct v4l2r_surface other = {
+        .id = 7, .width = 64, .height = 72, .capture_index = -1,
+        .decode_status = VA_STATUS_SUCCESS,
+    };
+    next_created_index = 0;
+    init_mock_driver(&drv);
+    init_mock_context(&ctx, &drv, V4L2_MEMORY_DMABUF, V4L2_PIX_FMT_NV12);
+    ctx.capture_format.fmt.pix_mp.height = 80;
+    ctx.capture_format.fmt.pix_mp.plane_fmt[0].sizeimage = mock_plane_len;
+    other.backing = import_nv12(72, V4L2_PIX_FMT_P010, &client, &client_size);
+    assert(v4l2r_context_bind_surface(&ctx, &other) != VA_STATUS_SUCCESS);
+    assert(!other.shadow);
+    munmap(client, client_size);
+    v4l2r_surface_free_backing(&other);
+    cleanup_mock_context(&ctx);
+
+    mock_plane_len = 64 * 64 * 3 / 2;
+    memfd_exports = false;
+}
+
 int main(void)
 {
     struct rlimit core = { 0, 0 };
@@ -485,6 +628,7 @@ int main(void)
     test_dmabuf_replaces_mismatched_fgs_backing();
     test_av1_linear_threshold();
     test_interchange_fgs_in_place();
+    test_dmabuf_shadow_for_imported_layout();
 #if HAVE_V4L2_PIX_FMT_P010
     test_linear_probe_reuse_p010();
 #endif

@@ -239,6 +239,42 @@ static bool same_tile_grid(uint32_t capture_width, uint32_t capture_height,
 }
 
 /*
+ * Chrome mixes buffers it imports (linear, its own allocation) with VA
+ * surfaces it created and exported before decoding (Interchange when
+ * LIBVA_V4L2_APPLE_INTERCHANGE=1) in one decoder pool. Whichever binds
+ * first sets the queue; an imported linear buffer first would leave every
+ * exported Interchange surface undecodable. Whether such surfaces, for
+ * this picture and not bound elsewhere, are waiting: then the queue takes
+ * Interchange and the imported buffer a copy (see backing_takes_copy()).
+ */
+static bool interchange_pool_waiting(struct v4l2r_context *ctx,
+				     const struct v4l2r_surface *first,
+				     uint32_t twin)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2r_surface *s;
+	unsigned int iter = 0;
+	bool found = false;
+
+	if (!v4l2r_converter_supports(drv, twin) ||
+	    !v4l2r_converter_writes(drv, first->backing->pixelformat))
+		return false;
+
+	pthread_mutex_lock(&drv->mutex);
+	while (!found && (s = v4l2r_handles_next(&drv->surfaces, &iter, NULL))) {
+		const struct v4l2r_surface_backing *b = s->backing;
+
+		found = s != first && b && b->exported && !b->imported &&
+			b->pixelformat == twin &&
+			(!s->ctx || s->ctx == ctx) && s->capture_index < 0 &&
+			same_tile_grid(b->width, b->height, ctx->picture_width,
+				       ctx->picture_height);
+	}
+	pthread_mutex_unlock(&drv->mutex);
+	return found;
+}
+
+/*
  * Whether the picture is monochrome (4:0:0). Interchange is a two-component
  * 4:2:0 layout. v4l2r_decode() sets the sequence controls before the first
  * bind, so read them back; when they cannot be read, assume monochrome and
@@ -467,8 +503,14 @@ static int select_capture_format(struct v4l2r_context *ctx,
 		ctx->pic.display_target->backing->av1_display &&
 		v4l2r_converter_has_av1_fgs(ctx->drv) &&
 		v4l2r_converter_supports(ctx->drv, twin);
-	if (twin && !split && surface->backing && surface->backing->pixelformat != twin)
-		twin = 0;
+	bool via_copy = false;
+
+	if (twin && !split && surface->backing && surface->backing->pixelformat != twin) {
+		via_copy = surface->backing->imported &&
+			   interchange_pool_waiting(ctx, surface, twin);
+		if (!via_copy)
+			twin = 0;
+	}
 	if (twin) {
 		const char *reason = NULL;
 
@@ -494,13 +536,15 @@ static int select_capture_format(struct v4l2r_context *ctx,
 			ctx->split_av1 = split;
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
 				   "capture-format", 0,
-				   "using Apple Interchange %.4s instead of %.4s",
-				   (const char *)&twin, (const char *)&best);
+				   "using Apple Interchange %.4s instead of %.4s%s",
+				   (const char *)&twin, (const char *)&best,
+				   via_copy ? " (exported pool; the imported "
+					      "first surface takes a copy)" : "");
 			return 0;
 		}
 
 		/* The exported layout cannot change any more. */
-		if (surface->backing && !split) {
+		if (surface->backing && !split && !via_copy) {
 			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
 				   V4L2R_DIAG_UNSUPPORTED, "capture-format", 0,
 				   "exported Apple Interchange %.4s surface "
@@ -891,9 +935,13 @@ bool v4l2r_backing_matches_format(const struct v4l2r_context *ctx,
 	uint32_t height = v4l2r_format_height(fmt);
 	uint32_t pitch = v4l2r_format_bytesperline(fmt);
 
+	/* An imported buffer states the picture size (Chrome: 640x360) and
+	 * may still be laid out for the padded height the decoder writes
+	 * (chroma at 368 rows); its layout, checked below, decides. */
 	if (backing->pixelformat != v4l2r_format_pixelformat(fmt) ||
 	    backing->width != width ||
-	    backing->height != height ||
+	    (backing->imported ? backing->height > height :
+				 backing->height != height) ||
 	    backing->pitch != pitch)
 		return false;
 
@@ -942,6 +990,34 @@ static bool backing_matches_capture(const struct v4l2r_context *ctx,
 }
 
 /*
+ * A client may import a linear buffer the decoder cannot write: the exact
+ * picture height where the decoder pads (Chrome, 640x360 against 368
+ * rows), another pitch, or linear memory for an Interchange queue. Such a
+ * surface decodes into a shadow in the CAPTURE layout, copied into the
+ * client's buffer after each decode (v4l2r_surface_copy_shadow()). The
+ * picture must fit the queue, and an Interchange queue needs the
+ * converter to read it back.
+ */
+static bool backing_takes_copy(struct v4l2r_context *ctx,
+			       const struct v4l2r_surface_backing *backing)
+{
+	uint32_t queue = v4l2r_format_pixelformat(&ctx->capture_format);
+	const struct v4l2r_format_info *info =
+		v4l2r_format_by_pixelformat(backing->pixelformat);
+
+	if (ctx->conv || ctx->capture_memory != V4L2_MEMORY_DMABUF ||
+	    !backing->imported || !info || !info->linear ||
+	    backing->width > v4l2r_format_width(&ctx->capture_format) ||
+	    backing->height > v4l2r_format_height(&ctx->capture_format))
+		return false;
+	if (queue == backing->pixelformat)
+		return true;
+	return queue == v4l2r_interchange_twin(backing->pixelformat) &&
+	       v4l2r_converter_supports(ctx->drv, queue) &&
+	       v4l2r_converter_writes(ctx->drv, backing->pixelformat);
+}
+
+/*
  * DMABUF mode: point CAPTURE buffer |index| at the surface's standalone
  * backing, so the decoder writes into the very dma-buf the client already
  * exported. A surface without backing gets one allocated (a recycled
@@ -978,7 +1054,33 @@ static int capture_attach_backing(struct v4l2r_context *ctx, int index,
 	}
 	backing = surface->backing;
 
-	if (!backing_matches_capture(ctx, backing)) {
+	if (backing_matches_capture(ctx, backing)) {
+		/* A shadow from an earlier context is no longer needed. */
+		v4l2r_surface_free_shadow(surface);
+	} else if (backing_takes_copy(ctx, backing)) {
+		if (!surface->shadow ||
+		    !backing_matches_capture(ctx, surface->shadow)) {
+			VAStatus status =
+				v4l2r_surface_alloc_capture_shadow(ctx, surface);
+
+			if (status != VA_STATUS_SUCCESS) {
+				v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+					   V4L2R_DIAG_ALLOCATION, "shadow-alloc",
+					   -ENOMEM,
+					   "failed to allocate a shadow for surface 0x%08x",
+					   surface->id);
+				return status == VA_STATUS_ERROR_ALLOCATION_FAILED ?
+				       -ENOMEM : -EIO;
+			}
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
+				   "shadow", 0,
+				   "surface 0x%08x imported %.4s %ux%u pitch %u: "
+				   "decoding into a shadow and copying",
+				   surface->id, (const char *)&backing->pixelformat,
+				   backing->width, backing->height, backing->pitch);
+		}
+		backing = surface->shadow;
+	} else {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_CLIENT,
 			   "backing-match", -EINVAL,
 			   "surface 0x%08x backing (%.4s %ux%u pitch %u) does not "
@@ -1102,7 +1204,8 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 		}
 	} else if (!ctx->split_av1 && surface->backing &&
 		   (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
-		    !backing_matches_capture(ctx, surface->backing))) {
+		    !backing_matches_capture(ctx, surface->backing)) &&
+		   !backing_takes_copy(ctx, surface->backing)) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_CLIENT,
 			   "capture-bind", -EINVAL,
 			   "cannot decode into the already-exported surface layout");
