@@ -69,7 +69,7 @@ static inline uint64_t v4l2r_now_ns(void)
 #endif
 
 /* Number of OUTPUT (bitstream) buffers in the per-context circular queue. */
-#define V4L2R_OUTPUT_BUFFERS		4
+#define V4L2R_OUTPUT_BUFFERS		15
 /* Largest CAPTURE buffer count we can track in the queued bitmask. With a
  * per-frame buffer pool the count reaches roughly the client's live surface
  * count plus the pipeline depth, so keep headroom up to the 64-bit bitmask. */
