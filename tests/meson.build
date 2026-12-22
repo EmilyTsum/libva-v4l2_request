@@ -482,7 +482,7 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
                   'imported-invalid-modifier', 'rebind-pending-display',
                   'split-clean-display', 'split-two-targets',
                   'interchange-display', 'interchange-cpu-copy',
-                  'interchange-cpu-copy-probe']
+                  'interchange-cpu-copy-probe', 'zero-copy-fgs-sync']
     test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15,
       env: case.startswith('interchange-') ? interchange_env : {})
   endforeach

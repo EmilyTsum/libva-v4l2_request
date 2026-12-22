@@ -780,6 +780,7 @@ static void test_poll_only_cpu_fallback(void)
 			src_uv[y * TEST_W + x] = (uint8_t)((0x80 + y * 13 + x) & 0xff);
 
 	setup_ctx(true, true);
+	ctx->av1_submit_at_end = false;
 
 	const uint32_t y_off = 4096;
 	const uint32_t y_pitch = 192;
@@ -1310,6 +1311,62 @@ static void test_interchange_cpu_copy_probe(void)
 	printf("av1-fgs: interchange-cpu-copy-probe ok\n");
 }
 
+static void run_zero_copy_fgs_sync_case(bool submit_at_end, bool imported,
+					bool exported, bool expect_sync)
+{
+	setup_ctx(true, true);
+	ctx->av1_submit_at_end = submit_at_end;
+	dec_capture_ready = true;
+	scaler_capture_ready = true;
+
+	VASurfaceID ref = alloc_bound_surface();
+	VASurfaceID disp = alloc_unbound_surface();
+	struct v4l2r_surface *d = V4L2R_SURFACE(&drv, disp);
+
+	assert(v4l2r_surface_alloc_scaler_backing(&drv, d, V4L2_PIX_FMT_NV12,
+						  TEST_W, TEST_H, TEST_W,
+						  TEST_SIZE) ==
+	       VA_STATUS_SUCCESS);
+	d->backing->imported = imported;
+	d->backing->exported = exported;
+	if (imported) {
+		d->backing->drm_modifier = DRM_FORMAT_MOD_LINEAR;
+		d->backing->plane_pitch[0] = TEST_W;
+		d->backing->plane_pitch[1] = TEST_W;
+		d->backing->plane_offset[0] = 0;
+		d->backing->plane_offset[1] = TEST_W * TEST_H;
+	}
+
+	VADecPictureParameterBufferAV1 pic = make_key_pic(ref, disp, true);
+	assert(v4l2r_BeginPicture(&va, ctx_id, disp) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+
+	if (expect_sync) {
+		assert(!d->fgs_pending);
+		assert(scaler_qbuf_cap_calls == 1);
+		assert(scaler_dqbuf_cap_calls == 1);
+	} else {
+		assert(d->fgs_pending == submit_at_end);
+		assert(scaler_qbuf_cap_calls == 0);
+		assert(v4l2r_SyncSurface(&va, disp) == VA_STATUS_SUCCESS);
+		assert(!d->fgs_pending);
+		assert(scaler_qbuf_cap_calls == 1);
+		assert(scaler_dqbuf_cap_calls == 1);
+	}
+
+	teardown_ctx();
+}
+
+static void test_zero_copy_fgs_sync(void)
+{
+	run_zero_copy_fgs_sync_case(true, true, false, true);
+	run_zero_copy_fgs_sync_case(true, false, true, true);
+	run_zero_copy_fgs_sync_case(false, true, false, false);
+	run_zero_copy_fgs_sync_case(true, false, false, false);
+	printf("av1-fgs: zero-copy-fgs-sync ok\n");
+}
+
 int main(int argc, char **argv)
 {
 	const char *which = argc > 1 ? argv[1] : "all";
@@ -1352,6 +1409,9 @@ int main(int argc, char **argv)
 	if (strcmp(which, "all") == 0 ||
 	    strcmp(which, "interchange-cpu-copy-probe") == 0)
 		test_interchange_cpu_copy_probe();
+	if (strcmp(which, "all") == 0 ||
+	    strcmp(which, "zero-copy-fgs-sync") == 0)
+		test_zero_copy_fgs_sync();
 
 	return 0;
 }
