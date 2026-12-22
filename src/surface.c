@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -709,15 +710,27 @@ void v4l2r_surface_drop_derive_probe(struct v4l2r_driver *drv,
 		surface_backing_destroy(backing);
 }
 
-void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
+static void backing_destroy(struct v4l2r_surface_backing *backing)
 {
-	struct v4l2r_surface_backing *backing = surface->backing;
-
 	if (!backing)
 		return;
 
-	surface->backing = NULL;
 	surface_backing_destroy(backing);
+}
+
+void v4l2r_surface_free_shadow(struct v4l2r_surface *surface)
+{
+	/* A CAPTURE buffer still pointing at the shadow holds its own
+	 * duplicates of the dma-bufs. */
+	backing_destroy(surface->shadow);
+	surface->shadow = NULL;
+}
+
+void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
+{
+	v4l2r_surface_free_shadow(surface);
+	backing_destroy(surface->backing);
+	surface->backing = NULL;
 }
 
 /* ioctl() on a probe fd, retried on EINTR. Returns 0 or -errno. */
@@ -1787,8 +1800,9 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
  * VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT, as a bare backing of its own would
  * not match the queue either.
  */
-VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
-					     struct v4l2r_surface *surface)
+static VAStatus capture_backing_new(struct v4l2r_context *ctx,
+				    const struct v4l2r_surface *surface,
+				    struct v4l2r_surface_backing **result)
 {
 	const struct v4l2_format *capture = &ctx->capture_format;
 	bool mplane = V4L2_TYPE_IS_MULTIPLANAR(capture->type);
@@ -1940,7 +1954,7 @@ VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 
 	backing->pixelformat = pixelformat;
 	close(fd);
-	surface->backing = backing;
+	*result = backing;
 	return VA_STATUS_SUCCESS;
 
 fail:
@@ -1949,6 +1963,25 @@ fail:
 	free(backing);
 	return saw_enomem ? VA_STATUS_ERROR_ALLOCATION_FAILED :
 			    VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
+VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
+					     struct v4l2r_surface *surface)
+{
+	return capture_backing_new(ctx, surface, &surface->backing);
+}
+
+VAStatus v4l2r_surface_alloc_capture_shadow(struct v4l2r_context *ctx,
+					    struct v4l2r_surface *surface)
+{
+	struct v4l2r_surface_backing *shadow = NULL;
+	VAStatus status = capture_backing_new(ctx, surface, &shadow);
+
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+	backing_destroy(surface->shadow);
+	surface->shadow = shadow;
+	return VA_STATUS_SUCCESS;
 }
 
 /*
@@ -2069,9 +2102,13 @@ VAStatus v4l2r_surface_alloc_scaler_backing(struct v4l2r_driver *drv,
 				    (b->plane_offset[1] == expected_uv_off);
 		}
 
+		/* An imported buffer may state the picture height below
+		 * the job's padded one; its chroma offset above shows it
+		 * holds the padded rows. */
 		if (layout_ok &&
 		    b->pixelformat == pixelformat &&
-		    b->width == width && b->height == height &&
+		    b->width >= width &&
+		    (b->height >= height || b->imported) &&
 		    b->nb_planes == 1 &&
 		    (!min_pitch || b->pitch == min_pitch) &&
 		    b->plane_size[0] >= min_size) {
@@ -2214,31 +2251,205 @@ VAStatus v4l2r_surface_capture_view(struct v4l2r_surface *surface,
 	}
 
 	if (need_maps) {
-		for (unsigned int i = 0; i < capture->nb_planes; i++) {
-			if (!capture->map[i]) {
-				void *addr;
+		struct v4l2r_surface_backing *mem = surface->shadow ?
+						    surface->shadow :
+						    surface->backing;
 
-				/* DMABUF-mode buffers have no mmap offset on
-				 * the video node; map the dma-buf itself. */
-				if (ctx->capture_memory == V4L2_MEMORY_DMABUF)
-					addr = mmap(NULL, capture->plane_size[i],
-						    PROT_READ | PROT_WRITE,
-						    MAP_SHARED,
-						    capture->dmabuf_fd[i], 0);
-				else
-					addr = mmap(NULL, capture->plane_size[i],
-						    PROT_READ | PROT_WRITE,
-						    MAP_SHARED, ctx->video_fd,
-						    capture->plane_mem_offset[i]);
-				if (addr == MAP_FAILED)
-					return VA_STATUS_ERROR_OPERATION_FAILED;
-				capture->map[i] = addr;
+		if (ctx->capture_memory == V4L2_MEMORY_DMABUF && mem) {
+			for (unsigned int i = 0;
+			     i < capture->nb_planes && i < mem->nb_planes;
+			     i++) {
+				if (!mem->map[i]) {
+					void *addr = mmap(NULL,
+						mem->plane_size[i],
+						PROT_READ | PROT_WRITE,
+						MAP_SHARED,
+						mem->dmabuf_fd[i], 0);
+					if (addr == MAP_FAILED)
+						return VA_STATUS_ERROR_OPERATION_FAILED;
+					mem->map[i] = addr;
+				}
+				view->map[i] = mem->map[i];
 			}
-			view->map[i] = capture->map[i];
+		} else {
+			for (unsigned int i = 0; i < capture->nb_planes; i++) {
+				if (!capture->map[i]) {
+					void *addr;
+
+					/* DMABUF-mode buffers have no mmap offset on
+					 * the video node; map the dma-buf itself. */
+					if (ctx->capture_memory == V4L2_MEMORY_DMABUF)
+						addr = mmap(NULL, capture->plane_size[i],
+							    PROT_READ | PROT_WRITE,
+							    MAP_SHARED,
+							    capture->dmabuf_fd[i], 0);
+					else
+						addr = mmap(NULL, capture->plane_size[i],
+							    PROT_READ | PROT_WRITE,
+							    MAP_SHARED, ctx->video_fd,
+							    capture->plane_mem_offset[i]);
+					if (addr == MAP_FAILED)
+						return VA_STATUS_ERROR_OPERATION_FAILED;
+					capture->map[i] = addr;
+				}
+				view->map[i] = capture->map[i];
+			}
 		}
 	}
 
 	return VA_STATUS_SUCCESS;
+}
+
+/* The view of a backing itself (not of a CAPTURE buffer bound to it). */
+static VAStatus backing_view(struct v4l2r_surface_backing *backing,
+			     bool need_maps, struct v4l2r_frame_view *view)
+{
+	memset(view, 0, sizeof(*view));
+
+	view->info = v4l2r_format_by_pixelformat(backing->pixelformat);
+	if (!view->info)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	view->pixelformat = backing->pixelformat;
+	view->width = backing->width;
+	view->height = backing->height;
+	view->pitch = backing->pitch;
+	view->drm_modifier = backing->imported ? backing->drm_modifier :
+			     view->info->drm_modifier;
+	if (backing->imported) {
+		view->has_layout = true;
+		for (unsigned int i = 0; i < 2; i++) {
+			view->plane_pitch[i] = backing->plane_pitch[i];
+			view->plane_offset[i] = backing->plane_offset[i];
+			view->plane_obj[i] = backing->plane_obj[i];
+		}
+	}
+	view->nb_planes = backing->nb_planes;
+
+	for (unsigned int i = 0; i < backing->nb_planes; i++) {
+		view->plane_size[i] = backing->plane_size[i];
+		view->dmabuf_fd[i] = backing->dmabuf_fd[i];
+	}
+
+	if (need_maps) {
+		for (unsigned int i = 0; i < backing->nb_planes; i++) {
+			if (!backing->map[i]) {
+				void *addr = mmap(NULL, backing->plane_size[i],
+						  PROT_READ | PROT_WRITE,
+						  MAP_SHARED,
+						  backing->dmabuf_fd[i], 0);
+				if (addr == MAP_FAILED)
+					return VA_STATUS_ERROR_OPERATION_FAILED;
+				backing->map[i] = addr;
+			}
+			view->map[i] = backing->map[i];
+		}
+	}
+
+	return VA_STATUS_SUCCESS;
+}
+
+/* Copy the top-left width x height picture between two linear 4:2:0
+ * views of one pixelformat, each with its own pitches and plane offsets. */
+static VAStatus linear_copy(const struct v4l2r_frame_view *src,
+			    const struct v4l2r_frame_view *dst,
+			    uint32_t width, uint32_t height)
+{
+	const struct v4l2r_frame_view *views[2] = { src, dst };
+	unsigned int bytes = src->info->bit_depth > 8 ? 2 : 1;
+	size_t rows[2] = { height, (height + 1u) / 2 };
+	size_t row_bytes[2] = { (size_t)width * bytes,
+				((size_t)width + 1) / 2 * 2 * bytes };
+	uint8_t *base[2][2];
+	size_t pitch[2][2];
+
+	if (!src->info->linear || src->pixelformat != dst->pixelformat ||
+	    !width || !height)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	for (unsigned int v = 0; v < 2; v++) {
+		const struct v4l2r_frame_view *f = views[v];
+
+		for (unsigned int p = 0; p < 2; p++) {
+			unsigned int obj = f->has_layout ? f->plane_obj[p] :
+					   (f->nb_planes == 2 ? p : 0);
+			uint64_t off = f->has_layout ? f->plane_offset[p] :
+				       (p && f->nb_planes == 1 ?
+					(uint64_t)f->pitch * f->height : 0);
+			size_t pt = f->has_layout ? f->plane_pitch[p] : f->pitch;
+
+			if (obj >= f->nb_planes || !f->map[obj] ||
+			    row_bytes[p] > pt ||
+			    off + (uint64_t)(rows[p] - 1) * pt + row_bytes[p] >
+			    f->plane_size[obj])
+				return VA_STATUS_ERROR_OPERATION_FAILED;
+			base[v][p] = (uint8_t *)f->map[obj] + off;
+			pitch[v][p] = pt;
+		}
+	}
+
+	for (unsigned int p = 0; p < 2; p++) {
+		for (size_t y = 0; y < rows[p]; y++)
+			memcpy(base[1][p] + y * pitch[1][p],
+			       base[0][p] + y * pitch[0][p], row_bytes[p]);
+	}
+	return VA_STATUS_SUCCESS;
+}
+
+VAStatus v4l2r_surface_copy_shadow(struct v4l2r_surface *surface)
+{
+	struct v4l2r_context *ctx = surface->ctx;
+	struct v4l2r_readback rb = V4L2R_READBACK_INIT;
+	struct v4l2r_frame_view src, dst;
+	VAStatus status;
+
+	if (!ctx || surface->capture_index < 0 || !surface->shadow ||
+	    !surface->backing)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	/* The client reads its own memory without syncing (implicit fences
+	 * cover only the decoder's dma-buf), so the copy is done before the
+	 * submission returns. */
+	status = v4l2r_sync_capture(ctx, surface->capture_index);
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+	if (surface->decode_status != VA_STATUS_SUCCESS)
+		return surface->decode_status;
+
+	status = v4l2r_surface_capture_view(surface, true, &src);
+	if (status == VA_STATUS_SUCCESS && src.info->interchange) {
+		struct v4l2r_frame_view compressed = src;
+
+		status = v4l2r_converter_readback(ctx->drv, &compressed, &src,
+						  &rb);
+	}
+	if (status == VA_STATUS_SUCCESS)
+		status = backing_view(surface->backing, true, &dst);
+	/* As before a decode into a client buffer (capture_wait_readers()):
+	 * the GPU may still be reading the frame this surface last showed. */
+	for (unsigned int i = 0;
+	     status == VA_STATUS_SUCCESS && i < dst.nb_planes; i++) {
+		if (dst.dmabuf_fd[i] >= 0 &&
+		    v4l2r_poll_one(dst.dmabuf_fd[i], POLLOUT,
+				   V4L2R_POLL_TIMEOUT_MS) < 0)
+			status = VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+	if (status == VA_STATUS_SUCCESS) {
+		uint32_t width = dst.width < src.width ? dst.width : src.width;
+		uint32_t height = dst.height < src.height ? dst.height :
+							    src.height;
+
+		status = linear_copy(&src, &dst, width, height);
+	}
+	v4l2r_converter_readback_release(&rb);
+	if (status != VA_STATUS_SUCCESS) {
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_UNSUPPORTED,
+			   "shadow-copy", 0,
+			   "failed to copy the frame into the imported layout of surface 0x%08x",
+			   surface->id);
+		surface->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
+	}
+	return status;
 }
 
 /*
@@ -2270,48 +2481,7 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 			return status;
 	}
 
-	view->info = v4l2r_format_by_pixelformat(surface->backing->pixelformat);
-	if (!view->info)
-		return VA_STATUS_ERROR_OPERATION_FAILED;
-
-	view->pixelformat = surface->backing->pixelformat;
-	view->width = surface->backing->width;
-	view->height = surface->backing->height;
-	view->pitch = surface->backing->pitch;
-	view->drm_modifier = surface->backing->imported ?
-			     surface->backing->drm_modifier :
-			     view->info->drm_modifier;
-	if (surface->backing->imported) {
-		view->has_layout = true;
-		for (unsigned int i = 0; i < 2; i++) {
-			view->plane_pitch[i] = surface->backing->plane_pitch[i];
-			view->plane_offset[i] = surface->backing->plane_offset[i];
-			view->plane_obj[i] = surface->backing->plane_obj[i];
-		}
-	}
-	view->nb_planes = surface->backing->nb_planes;
-
-	for (unsigned int i = 0; i < surface->backing->nb_planes; i++) {
-		view->plane_size[i] = surface->backing->plane_size[i];
-		view->dmabuf_fd[i] = surface->backing->dmabuf_fd[i];
-	}
-
-	if (need_maps) {
-		for (unsigned int i = 0; i < surface->backing->nb_planes; i++) {
-			if (!surface->backing->map[i]) {
-				void *addr = mmap(NULL,
-					surface->backing->plane_size[i],
-					PROT_READ | PROT_WRITE, MAP_SHARED,
-					surface->backing->dmabuf_fd[i], 0);
-				if (addr == MAP_FAILED)
-					return VA_STATUS_ERROR_OPERATION_FAILED;
-				surface->backing->map[i] = addr;
-			}
-			view->map[i] = surface->backing->map[i];
-		}
-	}
-
-	return VA_STATUS_SUCCESS;
+	return backing_view(surface->backing, need_maps, view);
 }
 
 /*
