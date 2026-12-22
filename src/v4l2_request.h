@@ -1074,9 +1074,11 @@ bool v4l2r_converter_writes(struct v4l2r_driver *drv, uint32_t pixelformat);
 /* A one-shot linear copy of an Interchange frame made by the converter. */
 struct v4l2r_readback {
 	int fd;
+	int dmabuf;	/* the copy exported, for consumers that import it */
 	void *map;
 	size_t length;
 };
+#define V4L2R_READBACK_INIT { .fd = -1, .dmabuf = -1 }
 VAStatus v4l2r_converter_readback(struct v4l2r_driver *drv,
 				  const struct v4l2r_frame_view *src,
 				  struct v4l2r_frame_view *dst,

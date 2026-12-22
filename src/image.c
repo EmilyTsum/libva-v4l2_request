@@ -445,7 +445,7 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		return status;
 
 	/* Interchange frames are compressed; let the converter read them. */
-	struct v4l2r_readback rb = { .fd = -1 };
+	struct v4l2r_readback rb = V4L2R_READBACK_INIT;
 	if (view.info->interchange) {
 		struct v4l2r_frame_view src = view;
 

@@ -252,6 +252,7 @@ VAStatus v4l2r_converter_readback(struct v4l2r_driver *drv,
 	uint64_t deadline, ix_size;
 
 	rb->fd = -1;
+	rb->dmabuf = -1;
 	rb->map = NULL;
 	rb->length = 0;
 
@@ -325,6 +326,13 @@ VAStatus v4l2r_converter_readback(struct v4l2r_driver *drv,
 		rb->map = NULL;
 		goto fail;
 	}
+	struct v4l2_exportbuffer expbuf = {
+		.type = cap_fmt.type, .index = 0, .plane = 0,
+		.flags = O_RDONLY | O_CLOEXEC,
+	};
+	if (ioctl(rb->fd, VIDIOC_EXPBUF, &expbuf) < 0)
+		goto fail;
+	rb->dmabuf = expbuf.fd;
 
 	type = out_fmt.type;
 	if (ioctl(rb->fd, VIDIOC_STREAMON, &type) < 0)
@@ -372,8 +380,8 @@ VAStatus v4l2r_converter_readback(struct v4l2r_driver *drv,
 	dst->pitch = cap_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
 	dst->drm_modifier = dst->info->drm_modifier;
 	dst->nb_planes = 1;
-	dst->plane_size[0] = cap_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
-	dst->dmabuf_fd[0] = -1;
+	dst->plane_size[0] = rb->length;
+	dst->dmabuf_fd[0] = rb->dmabuf;
 	dst->map[0] = rb->map;
 	return VA_STATUS_SUCCESS;
 
@@ -386,8 +394,11 @@ void v4l2r_converter_readback_release(struct v4l2r_readback *rb)
 {
 	if (rb->map)
 		munmap(rb->map, rb->length);
+	if (rb->dmabuf >= 0)
+		close(rb->dmabuf);	/* an importer keeps its own reference */
 	if (rb->fd >= 0)
 		close(rb->fd);	/* releasing the queue stops streaming */
+	rb->dmabuf = -1;
 	rb->map = NULL;
 	rb->length = 0;
 	rb->fd = -1;

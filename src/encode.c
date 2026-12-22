@@ -2404,7 +2404,8 @@ static void close_dup_fds(int fds[VIDEO_MAX_PLANES], unsigned int count)
 	}
 }
 
-VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
+static VAStatus enc_end_picture(struct v4l2r_context *ctx,
+				struct v4l2r_readback *rb)
 {
 	struct v4l2r_driver *drv = ctx->drv;
 	struct v4l2r_enc *enc = ctx->enc;
@@ -2490,6 +2491,22 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	status = v4l2r_surface_view(drv, src, false, &view);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
+
+	/* A decoded Apple Interchange frame (HW transcode) is compressed;
+	 * the encoder takes its linear copy from the converter. */
+	if (view.info && view.info->interchange) {
+		struct v4l2r_frame_view compressed = view;
+
+		status = v4l2r_converter_readback(drv, &compressed, &view, rb);
+		if (status != VA_STATUS_SUCCESS) {
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+				   V4L2R_DIAG_UNSUPPORTED, "enc-end", 0,
+				   "cannot read Apple Interchange %.4s %ux%u back for encode",
+				   (const char *)&compressed.pixelformat,
+				   compressed.width, compressed.height);
+			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+		}
+	}
 
 	if (view.pixelformat != enc->raw_fourcc) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_CLIENT,
@@ -2603,7 +2620,9 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 			status = enc_ensure_dmabuf_bounce(ctx);
 			if (status != VA_STATUS_SUCCESS)
 				return status;
-			status = v4l2r_surface_view(drv, src, true, &view);
+			/* The readback copy is mapped already. */
+			status = rb->map ? VA_STATUS_SUCCESS :
+				 v4l2r_surface_view(drv, src, true, &view);
 			if (status != VA_STATUS_SUCCESS)
 				return status;
 			if (enc->output_two_plane) {
@@ -2632,7 +2651,8 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 		 * buffer while holding api_mutex (keeps surface maps cached
 		 * and avoids touching surface/capture state unlocked). */
 		out_idx = enc->next_out_buf;
-		status = v4l2r_surface_view(drv, src, true, &view);
+		status = rb->map ? VA_STATUS_SUCCESS :
+			 v4l2r_surface_view(drv, src, true, &view);
 		if (status != VA_STATUS_SUCCESS)
 			return status;
 		status = enc_copy_view_to_mmap(enc, &view,
@@ -3123,4 +3143,14 @@ VAStatus v4l2r_enc_sync_coded(struct v4l2r_driver *drv, VABufferID id)
 			return v4l2r_enc_finish(ctx);
 		v4l2r_api_cond_wait(drv, &drv->enc_cond);
 	}
+}
+
+VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
+{
+	struct v4l2r_readback rb = V4L2R_READBACK_INIT;
+	VAStatus status = enc_end_picture(ctx, &rb);
+
+	/* A queued DMABUF holds its own reference to the copy. */
+	v4l2r_converter_readback_release(&rb);
+	return status;
 }
