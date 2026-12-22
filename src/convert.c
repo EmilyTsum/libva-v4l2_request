@@ -230,6 +230,170 @@ static int dequeue_until(int fd, struct v4l2_buffer *buffer, uint64_t deadline, 
 }
 
 /*
+ * CPU readback of an Apple Interchange (AX12/AX03) frame: the scaler reads
+ * the compressed layout and writes its linear twin (NV12/P010) into one
+ * MMAP buffer, synchronously. Interchange is a display layout; this keeps
+ * vaGetImage() working for clients that download frames while it is on.
+ * On success dst describes the mapped linear frame until
+ * v4l2r_converter_readback_release().
+ */
+VAStatus v4l2r_converter_readback(struct v4l2r_driver *drv,
+				  const struct v4l2r_frame_view *src,
+				  struct v4l2r_frame_view *dst,
+				  struct v4l2r_readback *rb)
+{
+	struct v4l2_format out_fmt = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
+	struct v4l2_format cap_fmt = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
+	struct v4l2_requestbuffers reqbufs;
+	struct v4l2_plane planes[VIDEO_MAX_PLANES];
+	struct v4l2_buffer buffer;
+	enum v4l2_buf_type type;
+	uint32_t linear;
+	uint64_t deadline, ix_size;
+
+	rb->fd = -1;
+	rb->map = NULL;
+	rb->length = 0;
+
+	/* The scaler reads the layout from the start of the one object. */
+	if (!src->info || !src->info->interchange || src->dmabuf_fd[0] < 0 ||
+	    !v4l2r_interchange_views_match(src, src, &ix_size))
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	linear = V4L2_PIX_FMT_NV12;
+#if HAVE_V4L2_PIX_FMT_P010
+	if (src->info->bit_depth > 8)
+		linear = V4L2_PIX_FMT_P010;
+#else
+	if (src->info->bit_depth > 8)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+#endif
+	if (!v4l2r_converter_supports(drv, src->pixelformat) ||
+	    !v4l2r_converter_writes(drv, linear))
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	rb->fd = open(drv->converter.video_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (rb->fd < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	out_fmt.fmt.pix_mp.pixelformat = src->pixelformat;
+	out_fmt.fmt.pix_mp.width = src->width;
+	out_fmt.fmt.pix_mp.height = src->height;
+	out_fmt.fmt.pix_mp.num_planes = 1;
+	if (ioctl(rb->fd, VIDIOC_S_FMT, &out_fmt) < 0 ||
+	    out_fmt.fmt.pix_mp.pixelformat != src->pixelformat ||
+	    out_fmt.fmt.pix_mp.width != src->width ||
+	    out_fmt.fmt.pix_mp.height != src->height ||
+	    out_fmt.fmt.pix_mp.num_planes != 1 ||
+	    out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage > src->plane_size[0])
+		goto fail;
+
+	cap_fmt.fmt.pix_mp.pixelformat = linear;
+	cap_fmt.fmt.pix_mp.width = src->width;
+	cap_fmt.fmt.pix_mp.height = src->height;
+	cap_fmt.fmt.pix_mp.num_planes = 1;
+	if (ioctl(rb->fd, VIDIOC_S_FMT, &cap_fmt) < 0 ||
+	    cap_fmt.fmt.pix_mp.pixelformat != linear ||
+	    cap_fmt.fmt.pix_mp.width != src->width ||
+	    cap_fmt.fmt.pix_mp.height != src->height ||
+	    cap_fmt.fmt.pix_mp.num_planes != 1)
+		goto fail;
+
+	reqbufs = (struct v4l2_requestbuffers) {
+		.count = 1, .type = out_fmt.type, .memory = V4L2_MEMORY_DMABUF,
+	};
+	if (ioctl(rb->fd, VIDIOC_REQBUFS, &reqbufs) < 0 || reqbufs.count < 1)
+		goto fail;
+	reqbufs = (struct v4l2_requestbuffers) {
+		.count = 1, .type = cap_fmt.type, .memory = V4L2_MEMORY_MMAP,
+	};
+	if (ioctl(rb->fd, VIDIOC_REQBUFS, &reqbufs) < 0 || reqbufs.count < 1)
+		goto fail;
+
+	memset(planes, 0, sizeof(planes));
+	buffer = (struct v4l2_buffer) {
+		.index = 0, .type = cap_fmt.type, .memory = V4L2_MEMORY_MMAP,
+		.length = 1, .m.planes = planes,
+	};
+	if (ioctl(rb->fd, VIDIOC_QUERYBUF, &buffer) < 0 ||
+	    planes[0].length < cap_fmt.fmt.pix_mp.plane_fmt[0].sizeimage)
+		goto fail;
+	rb->length = planes[0].length;
+	rb->map = mmap(NULL, rb->length, PROT_READ, MAP_SHARED, rb->fd,
+		       planes[0].m.mem_offset);
+	if (rb->map == MAP_FAILED) {
+		rb->map = NULL;
+		goto fail;
+	}
+
+	type = out_fmt.type;
+	if (ioctl(rb->fd, VIDIOC_STREAMON, &type) < 0)
+		goto fail;
+	type = cap_fmt.type;
+	if (ioctl(rb->fd, VIDIOC_STREAMON, &type) < 0)
+		goto fail;
+
+	memset(planes, 0, sizeof(planes));
+	planes[0].m.fd = src->dmabuf_fd[0];
+	planes[0].length = src->plane_size[0];
+	planes[0].bytesused = out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+	buffer = (struct v4l2_buffer) {
+		.index = 0, .type = out_fmt.type, .memory = V4L2_MEMORY_DMABUF,
+		.length = 1, .m.planes = planes,
+	};
+	if (ioctl(rb->fd, VIDIOC_QBUF, &buffer) < 0)
+		goto fail;
+
+	memset(planes, 0, sizeof(planes));
+	buffer = (struct v4l2_buffer) {
+		.index = 0, .type = cap_fmt.type, .memory = V4L2_MEMORY_MMAP,
+		.length = 1, .m.planes = planes,
+	};
+	if (ioctl(rb->fd, VIDIOC_QBUF, &buffer) < 0)
+		goto fail;
+
+	deadline = v4l2r_now_ns() + UINT64_C(2000000000);
+	memset(planes, 0, sizeof(planes));
+	buffer = (struct v4l2_buffer) {
+		.type = cap_fmt.type, .memory = V4L2_MEMORY_MMAP,
+		.length = 1, .m.planes = planes,
+	};
+	if (dequeue_until(rb->fd, &buffer, deadline, true) < 0 ||
+	    (buffer.flags & V4L2_BUF_FLAG_ERROR))
+		goto fail;
+
+	memset(dst, 0, sizeof(*dst));
+	dst->info = v4l2r_format_by_pixelformat(linear);
+	if (!dst->info)
+		goto fail;
+	dst->pixelformat = linear;
+	dst->width = cap_fmt.fmt.pix_mp.width;
+	dst->height = cap_fmt.fmt.pix_mp.height;
+	dst->pitch = cap_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	dst->drm_modifier = dst->info->drm_modifier;
+	dst->nb_planes = 1;
+	dst->plane_size[0] = cap_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+	dst->dmabuf_fd[0] = -1;
+	dst->map[0] = rb->map;
+	return VA_STATUS_SUCCESS;
+
+fail:
+	v4l2r_converter_readback_release(rb);
+	return VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
+void v4l2r_converter_readback_release(struct v4l2r_readback *rb)
+{
+	if (rb->map)
+		munmap(rb->map, rb->length);
+	if (rb->fd >= 0)
+		close(rb->fd);	/* releasing the queue stops streaming */
+	rb->map = NULL;
+	rb->length = 0;
+	rb->fd = -1;
+}
+
+/*
  * Reap finished conversions. Nonblocking unless wait is set, in which case
  * at least one in-flight job is waited for. Returns the number of reaped
  * jobs or a negative error. ctx->mutex must be held.

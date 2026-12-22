@@ -444,24 +444,41 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	if (!view.info->linear || !view.info->va_fourcc ||
-	    !v4l2r_modifier_is_linear(view.drm_modifier))
-		return VA_STATUS_ERROR_OPERATION_FAILED;
+	/* Interchange frames are compressed; let the converter read them. */
+	struct v4l2r_readback rb = { .fd = -1 };
+	if (view.info->interchange) {
+		struct v4l2r_frame_view src = view;
 
-	if (image->format.fourcc != view.info->va_fourcc)
-		return VA_STATUS_ERROR_OPERATION_FAILED;
+		status = v4l2r_converter_readback(drv, &src, &view, &rb);
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
+
+	if (!view.info->linear || !view.info->va_fourcc ||
+	    !v4l2r_modifier_is_linear(view.drm_modifier) ||
+	    image->format.fourcc != view.info->va_fourcc) {
+		status = VA_STATUS_ERROR_OPERATION_FAILED;
+		goto out;
+	}
 
 	/* Bound the copy by both the surface view and the destination image so
 	 * a region larger than the image cannot overrun its buffer. */
 	if (width > view.width || height > view.height ||
-	    width > image->width || height > image->height)
-		return VA_STATUS_ERROR_OPERATION_FAILED;
+	    width > image->width || height > image->height) {
+		status = VA_STATUS_ERROR_OPERATION_FAILED;
+		goto out;
+	}
 
 	buffer = V4L2R_BUFFER_GET(drv, image->buf);
-	if (!buffer)
-		return VA_STATUS_ERROR_INVALID_BUFFER;
+	if (!buffer) {
+		status = VA_STATUS_ERROR_INVALID_BUFFER;
+		goto out;
+	}
 
-	return image_copy(&view, image, buffer, width, height, false);
+	status = image_copy(&view, image, buffer, width, height, false);
+out:
+	v4l2r_converter_readback_release(&rb);
+	return status;
 }
 
 VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
